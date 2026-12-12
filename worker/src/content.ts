@@ -1,5 +1,5 @@
 import { Env } from './types';
-import { readKind } from './db';
+import { getPostById, readKind, readPostPage } from './db';
 import {
     limitStr,
     parseLocalDateTimeMs,
@@ -544,6 +544,44 @@ export function isPostPublishedNow(post: PostItem, tz: string, nowMs = Date.now(
     return ts <= nowMs;
 }
 
+function publicPost(p: PostItem) {
+    const content = sanitizeHtml(p.content || '');
+    // sanitizeHtml 仅保留安全标签并将文字中的五种保留字符转义。分享标签由输出层重新转义。
+    const subtitle = String(p.subtitle || '').trim() || limitStr(content
+        .replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')
+        .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'), 160);
+    return {
+        id: String(p.id || ''),
+        title: String(p.title || ''),
+        subtitle,
+        category: String(p.category || '默认'),
+        post_type: String(p.post_type || 'article'),
+        content,
+        cover: safeUrl(p.cover, true),
+        created_at: String(p.created_at || ''),
+        updated_at: String(p.updated_at || ''),
+        pinned: Boolean(p.pinned),
+        tags: Array.isArray(p.tags) ? p.tags : [],
+        novel_mode: Boolean(p.novel_mode),
+        chars_per_page: Number(p.chars_per_page || 1800),
+    };
+}
+
+export async function getPublicPost(env: Env, id: string) {
+    const post = await getPostById(env.DB, id);
+    return post && isPostPublishedNow(post, getAppTz(env)) ? publicPost(post) : null;
+}
+
+export async function getPublicPostPage(env: Env, offset: number, limit: number) {
+    const tz = getAppTz(env);
+    const now = Date.now();
+    const posts = await readPostPage(env.DB, offset, limit, p => isPostPublishedNow(p, tz, now));
+    return posts.map(p => {
+        const { content: _body, ...summary } = publicPost(p);
+        return summary;
+    });
+}
+
 export async function getPublicPosts(env: Env) {
     const posts = await readKind<PostItem[]>(env.DB, 'posts', []);
     const tz = getAppTz(env);
@@ -554,21 +592,7 @@ export async function getPublicPosts(env: Env) {
         if (pinDiff !== 0) return pinDiff;
         return String(b.created_at || '').localeCompare(String(a.created_at || ''));
     });
-    return list.map((p) => ({
-        id: String(p.id || ''),
-        title: String(p.title || ''),
-        subtitle: String(p.subtitle || ''),
-        category: String(p.category || '默认'),
-        post_type: String(p.post_type || 'article'),
-        content: sanitizeHtml(p.content || ''),
-        cover: safeUrl(p.cover, true),
-        created_at: String(p.created_at || ''),
-        updated_at: String(p.updated_at || ''),
-        pinned: Boolean(p.pinned),
-        tags: Array.isArray(p.tags) ? p.tags : [],
-        novel_mode: Boolean(p.novel_mode),
-        chars_per_page: Number(p.chars_per_page || 1800),
-    }));
+    return list.map(publicPost);
 }
 
 export async function getMusicTracks(env: Env, includeAll = false) {

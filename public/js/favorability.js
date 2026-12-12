@@ -99,6 +99,11 @@
     function query() {
         if (button.disabled) return;
         var username = input.value.trim();
+        if (Array.from(username).length > 100) {
+            showMessage('用户名不得超过 100 个字符。', 'is-error', '名字过长');
+            input.focus();
+            return;
+        }
         if (!username) {
             showMessage('先写下你的 VRC 名字。', 'is-error', '还差一个名字');
             input.focus();

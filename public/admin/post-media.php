@@ -20,10 +20,7 @@ $authorized = isset($_COOKIE['LH_ADMIN_SID']) && lh_is_logged_in();
 $content = $authorized ? [] : lh_admin_content();
 if (!$authorized && !empty($content['posts_enabled'])) {
     $url = preg_quote(lh_post_media_url($file), '~');
-    foreach (lh_read('posts') as $post) {
-        if (!is_array($post) || !lh_post_is_public($post)) {
-            continue;
-        }
+    foreach (lh_indexed_posts(null, $file) as $post) {
         $body = (string) ($post['content'] ?? '');
         if (lh_post_media_name((string) ($post['cover'] ?? '')) === $file
             || (str_contains($body, $file)

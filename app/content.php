@@ -1,9 +1,37 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__ . '/photos.php';
+
 /**
  * 站点内容、帖子、访客统计、操作日志与安全备份模块
  */
+
+function lh_fav_key(string $username): string
+{
+    return function_exists('mb_strtolower') ? mb_strtolower($username, 'UTF-8') : strtolower($username);
+}
+
+function lh_fav_username(mixed $value): string
+{
+    $name = is_scalar($value) ? trim((string) $value) : '';
+    if (lh_strlen($name) > 100) {
+        throw new InvalidArgumentException('好感度用户名不得超过 100 个字符。');
+    }
+    return $name;
+}
+
+// 配置对象按字段补默认值。列表（包括空列表）必须整体采用用户的值。
+function lh_merge_content_defaults(array $defaults, array $stored): array
+{
+    foreach ($stored as $key => $value) {
+        $base = $defaults[$key] ?? null;
+        $defaults[$key] = is_array($base) && !array_is_list($base) && is_array($value)
+            ? lh_merge_content_defaults($base, $value)
+            : $value;
+    }
+    return $defaults;
+}
 
 function lh_default_favorability_rules(): array
 {
@@ -363,10 +391,10 @@ function lh_default_content(): array
 function lh_admin_content(): array
 {
     $stored = lh_read('content');
-    $content = array_replace_recursive(lh_default_content(), $stored);
+    $content = lh_merge_content_defaults(lh_default_content(), $stored);
     // 移除已废弃的副标题/像素徽标字段
     unset($content['subtitle_prefix'], $content['subtitle_name'], $content['pixel_text'], $content['pixel_mode']);
-    // 确保数组字段结构稳定，避免 array_replace_recursive 混入旧索引项
+    // 确保数组字段结构稳定
     $rawProjects = array_values(array_filter((array) ($content['projects'] ?? []), 'is_array'));
     $content['projects'] = array_map(static function (array $p): array {
         $p['enabled'] = !array_key_exists('enabled', $p) || !empty($p['enabled']);
@@ -455,27 +483,43 @@ function lh_post_is_public(array $post): bool
     }
 }
 
-function lh_public_posts(): array
+require_once __DIR__ . '/post-index.php';
+
+function lh_post_order(array $a, array $b): int
 {
-    $posts = array_values(array_filter(lh_read('posts'), static fn($post): bool => is_array($post) && lh_post_is_public($post)));
+    return ((int) !empty($b['pinned']) <=> (int) !empty($a['pinned']))
+        ?: strcmp((string) ($b['created_at'] ?? ''), (string) ($a['created_at'] ?? ''));
+}
 
-    usort($posts, static function (array $a, array $b): int {
-        return ((int) !empty($b['pinned']) <=> (int) !empty($a['pinned']))
-            ?: strcmp((string) ($b['created_at'] ?? ''), (string) ($a['created_at'] ?? ''));
-    });
+function lh_public_post(string $id): ?array
+{
+    $post = $id !== '' ? (lh_indexed_posts($id)[0] ?? null) : null;
+    return $post ? lh_present_post($post) : null;
+}
 
+function lh_present_post(array $post, bool $summary = false): array
+{
     $fields = ['id', 'title', 'subtitle', 'category', 'post_type', 'content', 'cover', 'created_at', 'updated_at', 'pinned', 'tags', 'novel_mode', 'chars_per_page'];
-    return array_map(static function (array $post) use ($fields): array {
-        $out = [];
-        foreach ($fields as $field) {
-            if (isset($post[$field])) {
-                $out[$field] = $post[$field];
-            }
-        }
-        $out['content'] = lh_sanitize_html((string) ($out['content'] ?? ''));
-        $out['cover'] = lh_safe_url((string) ($out['cover'] ?? ''), true);
-        return $out;
-    }, $posts);
+    $out = array_intersect_key($post, array_flip($fields));
+    $out['content'] = lh_sanitize_html((string) ($post['content'] ?? ''));
+    $out['cover'] = lh_safe_url((string) ($post['cover'] ?? ''), true);
+    if (trim((string) ($out['subtitle'] ?? '')) === '') {
+        $text = html_entity_decode(preg_replace('/<[^>]+>/', ' ', $out['content']) ?? '', ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $out['subtitle'] = lh_limit_str(trim(preg_replace('/\s+/u', ' ', $text) ?? ''), 160);
+    }
+    if ($summary) unset($out['content']);
+    return $out;
+}
+
+function lh_public_posts(?int $limit = null, int $offset = 0): array
+{
+    if ($limit !== null) {
+        $posts = lh_indexed_posts(null, null, $offset, $limit);
+        return array_map(static fn(array $post): array => lh_present_post($post, true), $posts);
+    }
+    $posts = array_values(array_filter(lh_read('posts'), static fn($post): bool => is_array($post) && lh_post_is_public($post)));
+    usort($posts, 'lh_post_order');
+    return array_map('lh_present_post', $posts);
 }
 
 function lh_music_tracks(bool $includeDisabled = false): array
@@ -516,6 +560,9 @@ function lh_track_visit(): array
         $stats[$today]['pv'] = (int) ($stats[$today]['pv'] ?? 0) + 1;
         $uv = is_array($stats[$today]['uv'] ?? null) ? $stats[$today]['uv'] : [];
         if (!in_array($visitorHash, $uv, true) && count($uv) < 50000) {
+            if (isset($stats[$today]['uv_count'])) {
+                $stats[$today]['uv_count'] = lh_visit_uv($stats[$today]) + 1;
+            }
             $uv[] = $visitorHash;
         }
         $stats[$today]['uv'] = $uv;
@@ -552,6 +599,11 @@ function lh_append_log(string $action, string $detail, string $result = 'success
     }
 }
 
+function lh_visit_uv(array $row): int
+{
+    return max(count((array) ($row['uv'] ?? [])), (int) ($row['uv_count'] ?? 0));
+}
+
 function lh_backups_dir(): string
 {
     $dir = LH_STORAGE_DIR . '/backups';
@@ -568,6 +620,8 @@ function lh_export_backup(string $note = '手动全量备份'): array
 {
     $bundle = [
         'format'     => 'liquidhome-backup-v1',
+        'source'     => 'php',
+        'format_version' => 1,
         'version'    => LH_APP_VERSION,
         'created_at' => gmdate('c'),
         'note'       => lh_limit_str($note, 100),
@@ -616,20 +670,51 @@ function lh_list_backups(): array
     return $items;
 }
 
+function lh_markdown_source($value): string
+{
+    if (!is_string($value) || lh_strlen($value) > 200000) {
+        throw new InvalidArgumentException('Markdown 原文必须是文字，最多 200,000 个字符。');
+    }
+    return $value;
+}
+
+function lh_post_tags(mixed $value): array
+{
+    if (!is_array($value) || !array_is_list($value) || count($value) > 50) {
+        throw new InvalidArgumentException('文章标签必须为列表，最多 50 项。');
+    }
+    $tags = [];
+    foreach ($value as $raw) {
+        if (!is_string($raw) || lh_strlen(trim($raw)) > 30) {
+            throw new InvalidArgumentException('每个文章标签最多 30 个字符。');
+        }
+        $tag = trim($raw);
+        if ($tag !== '' && !in_array($tag, $tags, true)) $tags[] = $tag;
+    }
+    return $tags;
+}
+
+function lh_check_post_size(array $post): void
+{
+    $encoded = json_encode($post, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR);
+    if (strlen($encoded) > 1500 * 1024) {
+        throw new InvalidArgumentException('单篇文章（含原文和 HTML）不能超过 1,500 KiB。');
+    }
+}
+
 function lh_sanitize_restored_kind(string $kind, array $payload): array
 {
     $text = static fn($value, int $limit): string => is_scalar($value) ? lh_limit_str((string) $value, $limit) : '';
     $url = static fn($value, bool $media = false, bool $relative = false): string => is_string($value) ? lh_safe_url($value, $media, $relative) : '';
     if ($kind === 'posts') {
         $cleanPosts = [];
+        $seen = [];
         foreach ($payload as $post) {
-            if (!is_array($post)) {
-                continue;
+            $id = is_array($post) ? ($post['id'] ?? null) : null;
+            if (!is_string($id) || !preg_match('/^[a-zA-Z0-9_-]{1,120}$/D', $id) || isset($seen[$id])) {
+                throw new InvalidArgumentException('备份中的文章 ID 无效或重复，已中止恢复。');
             }
-            $id = $post['id'] ?? null;
-            if (!is_string($id) || !preg_match('/^[a-zA-Z0-9_-]{1,80}$/D', $id)) {
-                continue;
-            }
+            $seen[$id] = true;
             $clean = ['id' => $id];
             foreach (['title' => 150, 'subtitle' => 250, 'category' => 40, 'scheduled_at' => 80, 'created_at' => 80, 'updated_at' => 80] as $field => $limit) {
                 $clean[$field] = trim($text($post[$field] ?? '', $limit));
@@ -637,18 +722,19 @@ function lh_sanitize_restored_kind(string $kind, array $payload): array
             $type = $post['post_type'] ?? 'article';
             $clean['post_type'] = in_array($type, ['article', 'moment', 'note'], true) ? $type : 'article';
             $clean['format'] = ($post['format'] ?? 'html') === 'markdown' ? 'markdown' : 'html';
-            $clean['content_md'] = $clean['format'] === 'markdown' ? $text($post['content_md'] ?? '', 200000) : '';
-            $clean['content'] = lh_sanitize_html($text($post['content'] ?? '', 2 * 1024 * 1024));
+            $clean['content_md'] = $clean['format'] === 'markdown' ? lh_markdown_source($post['content_md'] ?? '') : '';
+            $rawContent = (string) ($post['content'] ?? '');
+            if (strlen($rawContent) > 3000 * 1024) {
+                throw new InvalidArgumentException('备份中的单篇文章 HTML 内容过大，超过允许上限。');
+            }
+            $clean['content'] = lh_sanitize_html($rawContent);
             $clean['cover'] = $url($post['cover'] ?? '', true);
             foreach (['published', 'pinned', 'novel_mode'] as $field) {
                 $clean[$field] = !empty($post[$field]);
             }
-            $tags = is_array($post['tags'] ?? null) ? array_slice($post['tags'], 0, 12) : [];
-            $clean['tags'] = array_values(array_unique(array_filter(
-                array_map(static fn($tag): string => trim($text($tag, 30)), $tags),
-                static fn(string $tag): bool => $tag !== ''
-            )));
+            $clean['tags'] = lh_post_tags($post['tags'] ?? []);
             $clean['chars_per_page'] = max(300, min(10000, is_numeric($post['chars_per_page'] ?? null) ? (int) $post['chars_per_page'] : 1800));
+            lh_check_post_size($clean);
             $cleanPosts[] = $clean;
         }
         return $cleanPosts;
@@ -738,63 +824,7 @@ function lh_sanitize_restored_kind(string $kind, array $payload): array
     }
 
     if ($kind === 'photos') {
-        $cleanPhotoItem = static function ($ph) use ($text, $url): ?array {
-            if (!is_array($ph)) {
-                return null;
-            }
-            $u = $url($ph['url'] ?? '', true);
-            if ($u === '') {
-                return null;
-            }
-            $out = [
-                'url'     => $u,
-                'caption' => trim($text($ph['caption'] ?? '', 200)),
-            ];
-            foreach (['thumbnail', 'preview_url'] as $f) {
-                $safeFu = $url($ph[$f] ?? '', true);
-                if ($safeFu !== '') $out[$f] = $safeFu;
-            }
-            return $out;
-        };
-        if (count($payload) > 5000) {
-            throw new InvalidArgumentException('备份中相册数量超过允许上限 (5000)。');
-        }
-        $cleanAlbums = [];
-        foreach ($payload as $album) {
-            if (!is_array($album)) {
-                continue;
-            }
-            $rawAlbumPhotos = (array) ($album['photos'] ?? []);
-            if (count($rawAlbumPhotos) > 50000) {
-                throw new InvalidArgumentException('备份中单个相册直接照片数量超过上限 (50000)。');
-            }
-            $album['photos'] = array_values(array_filter(array_map($cleanPhotoItem, $rawAlbumPhotos)));
-            $rawTimeline = (array) ($album['timeline'] ?? []);
-            if (count($rawTimeline) > 5000) {
-                throw new InvalidArgumentException('备份中单个相册时间线节点数量超过上限 (5000)。');
-            }
-            $cleanTimeline = [];
-            foreach ($rawTimeline as $node) {
-                if (!is_array($node)) {
-                    continue;
-                }
-                $rawNodePhotos = (array) ($node['photos'] ?? []);
-                if (count($rawNodePhotos) > 50000) {
-                    throw new InvalidArgumentException('备份中单个时间线节点照片数量超过上限 (50000)。');
-                }
-                $cleanTimeline[] = [
-                    'id' => $text($node['id'] ?? '', 80), 'date' => $text($node['date'] ?? '', 30),
-                    'title' => $text($node['title'] ?? '', 100), 'description' => $text($node['description'] ?? '', 500),
-                    'photos' => array_values(array_filter(array_map($cleanPhotoItem, $rawNodePhotos))),
-                ];
-            }
-            $cleanAlbums[] = [
-                'id' => $text($album['id'] ?? '', 80), 'title' => $text($album['title'] ?? '', 100),
-                'description' => $text($album['description'] ?? '', 300), 'date' => $text($album['date'] ?? '', 30),
-                'photos' => $album['photos'], 'timeline' => $cleanTimeline,
-            ];
-        }
-        return $cleanAlbums;
+        return lh_sanitize_albums($payload);
     }
 
     if ($kind === 'music') {
@@ -823,7 +853,7 @@ function lh_sanitize_restored_kind(string $kind, array $payload): array
             'order' => ($payload['order'] ?? '') === 'random' ? 'random' : 'wall',
         ];
         foreach (['album_ids', 'node_keys', 'photo_keys'] as $field) {
-            $pattern = $field === 'album_ids' ? '/^[a-zA-Z0-9_-]{1,80}$/D' : '/^[a-f0-9]{64}$/D';
+            $pattern = $field === 'album_ids' ? '/^[a-zA-Z0-9_-]{1,120}$/D' : '/^[a-f0-9]{64}$/D';
             $keys = (array) ($payload[$field] ?? []);
             if (count($keys) > 50000) {
                 throw new InvalidArgumentException('备份中轮播列表条目数量超过上限 (50000)。');
@@ -839,7 +869,7 @@ function lh_sanitize_restored_kind(string $kind, array $payload): array
             if (!is_array($entry) || !preg_match('/^\d{4}-\d{2}-\d{2}$/D', (string) $day)) {
                 continue;
             }
-            $uv = (array) ($entry['uv'] ?? []);
+            $uv = (array) ($entry['uv'] ?? $entry['uv_hashes'] ?? []);
             if (count($uv) > 50000) {
                 throw new InvalidArgumentException('备份中单日统计访客数超过上限 (50000)。');
             }
@@ -847,12 +877,17 @@ function lh_sanitize_restored_kind(string $kind, array $payload): array
                 'pv' => is_numeric($entry['pv'] ?? null) ? max(0, (int) $entry['pv']) : 0,
                 'uv' => array_values(array_unique(array_filter($uv, static fn($key): bool => is_string($key) && preg_match('/^[a-f0-9]{64}$/D', $key)))),
             ];
+            // Workers may have compacted older days to counts with no individual hashes.
+            if (isset($entry['uv_count'])) {
+                $stats[$day]['uv_count'] = max(count($stats[$day]['uv']), (int) $entry['uv_count']);
+            }
         }
         ksort($stats);
         return array_slice($stats, -3650, null, true);
     }
 
     $records = [];
+    $names = [];
     $limits = ['wall' => 50000, 'messages' => 10000, 'guest_messages' => 10000, 'favorability' => 50000];
     $kindLimit = $limits[$kind] ?? 0;
     if (count($payload) > $kindLimit) {
@@ -863,7 +898,12 @@ function lh_sanitize_restored_kind(string $kind, array $payload): array
             continue;
         }
         if ($kind === 'favorability') {
-            $username = $text($row['username'] ?? '', 80);
+            $username = lh_fav_username($row['username'] ?? '');
+            $key = lh_fav_key($username);
+            if ($username === '' || isset($names[$key])) {
+                throw new InvalidArgumentException('备份中的好感度用户名为空或重复，请更正后再恢复。');
+            }
+            $names[$key] = true;
             $score = $row['score'] ?? -1;
             if ($username !== '' && is_numeric($score) && (int) $score >= -1 && (int) $score <= 100) {
                 $records[] = ['username' => $username, 'score' => (int) $score, 'update_date' => $text($row['update_date'] ?? '', 40)];
@@ -917,20 +957,39 @@ function lh_sanitize_restored_kind(string $kind, array $payload): array
 
 function lh_restore_backup_array(array $bundle): void
 {
-    if (($bundle['format'] ?? '') !== 'liquidhome-backup-v1' || !is_array($bundle['data'] ?? null)) {
+    $data = $bundle['data'] ?? null;
+    if (($bundle['format'] ?? '') !== 'liquidhome-backup-v1' || ($bundle['format_version'] ?? 1) !== 1
+        || (!is_array($data) && !($data instanceof stdClass))) {
         throw new InvalidArgumentException('备份文件格式不兼容，仅支持 liquidhome-backup-v1。');
     }
-    $expectedChecksum = (string) ($bundle['checksum'] ?? '');
-    $actualChecksum = hash('sha256', lh_encode_json($bundle['data']));
-    if ($expectedChecksum === '' || !hash_equals($expectedChecksum, $actualChecksum)) {
-        throw new InvalidArgumentException('备份校验和验证失败，文件可能已损坏或被修改。');
+    // Preserve {} and [] until the original v1 serializer has been verified.
+    $checksum = $bundle['checksum'] ?? null;
+    $flags = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR;
+    $encoded = json_encode($data, $flags | JSON_PRETTY_PRINT);
+    if (!is_string($checksum) || !hash_equals(hash('sha256', $encoded), $checksum)) {
+        unset($encoded);
+        $encoded = json_encode($data, $flags | JSON_UNESCAPED_LINE_TERMINATORS);
+        if (!is_string($checksum) || !hash_equals(hash('sha256', $encoded), $checksum)) {
+            throw new InvalidArgumentException('备份校验和验证失败，请检查文件完整性及来源版本。');
+        }
     }
+    if ($data instanceof stdClass) {
+        if (property_exists($data, 'photos')) lh_assert_album_lists($data->photos);
+        foreach (['posts', 'wall', 'guest_messages', 'messages', 'favorability'] as $kind) {
+            if (property_exists($data, $kind) && !is_array($data->$kind)) {
+                throw new InvalidArgumentException("备份中 {$kind} 不是列表，已中止恢复。");
+            }
+        }
+        $bundle['data'] = json_decode($encoded, true, 512, JSON_THROW_ON_ERROR);
+    }
+    unset($encoded, $data);
 
     // 先在内存中完成全量数据校验与净化，全部通过后再统一落盘，防止半途异常导致状态撕裂
     $staged = [];
     foreach (lh_backup_kinds() as $kind) {
-        if (!isset($bundle['data'][$kind]) || !is_array($bundle['data'][$kind])) {
-            continue;
+        if (!array_key_exists($kind, $bundle['data'])) continue;
+        if (!is_array($bundle['data'][$kind])) {
+            throw new InvalidArgumentException("备份中 {$kind} 栏目格式无效，已中止恢复。");
         }
         $staged[$kind] = lh_sanitize_restored_kind($kind, $bundle['data'][$kind]);
     }
@@ -946,58 +1005,90 @@ function lh_restore_backup_array(array $bundle): void
     }
 }
 
-/**
- * 清理不再被当前配置或任何存活 content 历史快照引用的头像/背景旧图片，防止历史回滚后破图
- */
+/** 只接受服务器自动命名的头像和背景图，文件替换后旧任务自动失效。 */
+function lh_content_media_version(string $key): ?string
+{
+    if (!preg_match('~^uploads/(?:avatars/avatar|backgrounds/bg)_[a-f0-9]{16}\.(?:jpe?g|png|webp|gif)$~D', $key)) {
+        return null;
+    }
+    $path = LH_PUBLIC_DIR . '/' . $key;
+    clearstatcache(true, $path);
+    if (is_link(dirname($path)) || is_link($path) || !is_file($path)) {
+        return null;
+    }
+    $stat = @stat($path);
+    $hash = @hash_file('sha256', $path);
+    return $stat && $hash ? implode(':', [$stat['ino'], $stat['mtime'], $stat['size'], $hash]) : null;
+}
+
+function lh_content_media_references(array $current): array
+{
+    if (array_is_list($current)) {
+        throw new RuntimeException('当前配置不可用。');
+    }
+    $ids = array_column(lh_versions('content', null, true), 'id');
+
+    $keep = [];
+    $collect = static function (array $data) use (&$keep): void {
+        preg_match_all('~uploads/(?:avatars/avatar|backgrounds/bg)_[a-f0-9]{16}\.(?:jpe?g|png|webp|gif)~', lh_encode_json($data), $matches);
+        foreach ($matches[0] as $key) {
+            $keep[$key] = true;
+        }
+    };
+    $collect($current);
+    foreach ($ids as $id) {
+        $snap = lh_version($id);
+        if ($snap['kind'] !== 'content' || array_is_list($snap['data'])) {
+            throw new RuntimeException('历史配置不可用。');
+        }
+        $collect($snap['data']);
+    }
+    return $keep;
+}
+
+/** 仅将被替换的图片排队。至少一天后由后续操作触发复核，绝不扫描并删除并发上传。 */
 function lh_cleanup_orphaned_content_media(string $subDir, string $candidatePath = ''): void
 {
     if (!in_array($subDir, ['avatars', 'backgrounds'], true)) {
         return;
     }
-    $field = $subDir === 'avatars' ? 'avatar' : 'bg_image';
-    $keep = [];
-
-    $cur = lh_read('content');
-    $curVal = is_array($cur) ? (string) ($cur[$field] ?? '') : '';
-    if (str_starts_with($curVal, 'uploads/' . $subDir . '/')) {
-        $keep[$curVal] = true;
-    }
-
-    foreach (lh_versions('content', null) as $meta) {
-        $vid = (string) ($meta['id'] ?? '');
-        if ($vid === '') {
-            continue;
-        }
-        try {
-            $snap = lh_version($vid);
-            $snapData = is_array($snap['data'] ?? null) ? $snap['data'] : [];
-            $ref = (string) ($snapData[$field] ?? '');
-            if (str_starts_with($ref, 'uploads/' . $subDir . '/')) {
-                $keep[$ref] = true;
+    try {
+        $queue = LH_STORAGE_DIR . '/media_purge.json';
+        lh_update_local_file($queue, 'media_purge', static function (array $items) use ($candidatePath, $subDir): array {
+            $now = time();
+            if (str_starts_with($candidatePath, "uploads/$subDir/")) {
+                $version = lh_content_media_version($candidatePath);
+                if ($version !== null) {
+                    $items[$candidatePath] = ['version' => $version, 'after' => $now + 86400];
+                }
             }
-        } catch (Throwable $e) {
-            // 读取单个历史损坏快照时不误删候选文件
-            if ($candidatePath !== '') {
-                $keep[$candidatePath] = true;
+            $due = array_filter($items, static fn($entry) => ($entry['after'] ?? PHP_INT_MAX) <= $now);
+            if (!$due) {
+                return $items;
             }
-        }
-    }
-
-    if ($candidatePath !== '' && str_starts_with($candidatePath, 'uploads/' . $subDir . '/') && !isset($keep[$candidatePath])) {
-        lh_delete_local_upload($candidatePath, $subDir);
-    }
-
-    $dir = rtrim(LH_UPLOADS_DIR, '/\\') . '/' . $subDir;
-    if (!is_dir($dir)) {
-        return;
-    }
-    foreach (glob($dir . '/*') ?: [] as $diskFile) {
-        if (!is_file($diskFile) || is_link($diskFile)) {
-            continue;
-        }
-        $rel = 'uploads/' . $subDir . '/' . basename($diskFile);
-        if (!isset($keep[$rel])) {
-            @unlink($diskFile);
-        }
+            // 在与内容保存相同的锁或数据库事务内重新读取引用，全部读取成功才允许删除。
+            try {
+                lh_update('content', static function (array $current) use ($due, &$items, $now): array {
+                    $keep = lh_content_media_references($current);
+                    foreach ($due as $key => $entry) {
+                        if (isset($keep[$key])) {
+                            $items[$key]['after'] = $now + 86400;
+                            continue;
+                        }
+                        $version = lh_content_media_version($key);
+                        if ($version === null || $version !== $entry['version'] || @unlink(LH_PUBLIC_DIR . '/' . $key)) {
+                            unset($items[$key]);
+                        }
+                    }
+                    return $current;
+                });
+            } catch (Throwable $error) {
+                error_log('[LiquidHome media] 清理延期：' . $error->getMessage());
+            }
+            return $items;
+        });
+    } catch (Throwable $error) {
+        // 媒体维护失败不能令已提交的背景更新进入上传失败补偿流程。
+        error_log('[LiquidHome media] 无法更新待清理列表：' . $error->getMessage());
     }
 }

@@ -27,8 +27,8 @@ $pageNonce = lh_admin_page_nonce();
     <script nonce="<?= lh_escape($pageNonce) ?>">(function(r){try{var d=localStorage.getItem('gScheme')==='dark';r.setAttribute('data-g-scheme',d?'dark':'light');var th=localStorage.getItem('gSiteTheme');if(th&&th!=='liquid-glass')r.setAttribute('data-g-theme',th);}catch(e){r.setAttribute('data-g-scheme','light');}})(document.documentElement);</script>
     <link rel="stylesheet" href="../style/glass-tokens.css?v=20261208-1">
     <link rel="stylesheet" href="../style/admin-glass.css?v=20261209-1">
-    <script src="../js/site-library.js?v=20261208-2" defer></script>
-    <script src="assets/admin-app.js?v=20261209-7" defer></script>
+    <script src="../js/site-library.js?v=20261212-1" defer></script>
+    <script src="assets/admin-app.js?v=20261212-1" defer></script>
 </head>
 <body>
     <div class="lh-bg" aria-hidden="true"></div>
@@ -349,9 +349,9 @@ $pageNonce = lh_admin_page_nonce();
                             <p class="lh-card-desc" style="margin:4px 0 0;">支持拖拽多图上传、相册/节点排序、照片跨节点移动；保存后同步更新。</p>
                         </div>
                         <div class="lh-row">
-                            <button type="button" class="lh-btn lh-btn-sm" id="toggleAlbumsBtn">全部折叠</button>
-                            <button type="button" class="lh-btn" id="newAlbumBtn">+ 新建相册</button>
-                            <button type="button" class="lh-btn lh-btn-primary" id="saveAlbumsBtn">保存全部相册更改</button>
+                            <button type="button" class="lh-btn lh-btn-sm" id="toggleAlbumsBtn" disabled>全部折叠</button>
+                            <button type="button" class="lh-btn" id="newAlbumBtn" disabled>+ 新建相册</button>
+                            <button type="button" class="lh-btn lh-btn-primary" id="saveAlbumsBtn" disabled>保存全部相册更改</button>
                         </div>
                     </div>
                     <div class="lh-list" id="albumsWrap"></div>

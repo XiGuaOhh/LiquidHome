@@ -31,6 +31,7 @@ export interface VrcStoredState {
     today_seconds?: number | null;
     _raw_bridge_today?: number;
     _raw_bridge_day?: string;
+    _bridge_closed_day?: string;
     daily_history?: Record<string, number>;
     world_stats?: Record<string, { visits: number; seconds: number }>;
     profile?: {
@@ -135,7 +136,8 @@ export function buildVrcPublicStatus(
     const todayKey = formatLocalDate(Date.now(), tz);
     const hist = src?.daily_history && typeof src.daily_history === 'object' ? src.daily_history : {};
     const histToday = Math.max(0, Math.trunc(Number(hist[todayKey] || 0)));
-    const storedToday = Math.max(0, Math.trunc(Number(src?.today_seconds || 0)));
+    const storedToday = src?._raw_bridge_day && src._raw_bridge_day !== todayKey
+        ? 0 : Math.max(0, Math.trunc(Number(src?.today_seconds || 0)));
     const todaySeconds = !stealth && s.show_duration && src ? Math.max(histToday, storedToday) : null;
 
     const heatmap: Array<{ date: string; seconds: number }> = [];
@@ -447,6 +449,8 @@ export async function handleVrcIngest(req: Request, env: Env): Promise<Response>
 
     const ttlSeconds = Math.max(10, Math.min(86400, Math.trunc(Number(input.ttl_seconds || 20))));
     const sessionSeconds = Math.max(0, Math.min(864000, Math.trunc(Number(input.session_seconds || 0))));
+    const gapLimit = Math.max(600, Math.min(3600, Math.trunc(Number(input.poll_interval_seconds) || 120)) * 2);
+    const previousDay = input.previous_day as { date?: string; seconds?: number; delta?: number } | undefined;
     const bridgeToday = Math.max(0, Math.min(86400, Math.trunc(Number(input.today_seconds || 0))));
     const worldLabel = isPublicWorld(priv) ? limitStr(input.world_label || '', 120) : '';
 
@@ -472,11 +476,19 @@ export async function handleVrcIngest(req: Request, env: Env): Promise<Response>
     await updateKind<VrcStoredState>(env.DB, 'vrc_status', {}, (prev) => {
         const todayKey = formatLocalDate(Date.now(), tz);
         const hist = { ...(prev.daily_history || {}) };
+        const yesterday = new Date(Date.parse(todayKey + 'T00:00:00Z') - 86400000).toISOString().slice(0, 10);
+        let closedDay = prev._bridge_closed_day;
+        let closingDelta = 0;
+        if (previousDay?.date === yesterday && closedDay !== yesterday) {
+            closingDelta = Math.min(gapLimit, Math.max(0, Math.trunc(Number(previousDay.delta) || 0)));
+            hist[yesterday] = Math.min(86400, Math.max((hist[yesterday] || 0) + closingDelta, Math.trunc(Number(previousDay.seconds) || 0)));
+            closedDay = yesterday;
+        }
         const prevRawDay = prev._raw_bridge_day || '';
         const prevRawToday = prevRawDay === todayKey ? Number(prev._raw_bridge_today || 0) : 0;
         const delta = bridgeToday >= prevRawToday
-            ? Math.min(600, bridgeToday - prevRawToday)
-            : Math.min(600, bridgeToday);
+            ? Math.min(gapLimit, bridgeToday - prevRawToday)
+            : Math.min(gapLimit, bridgeToday);
         const existingHistToday = Number(hist[todayKey] || 0);
         const prevEffectiveToday = prevRawDay === todayKey ? Number(prev.today_seconds || 0) : 0;
         const effectiveToday = Math.min(86400, Math.max(existingHistToday + delta, prevEffectiveToday + delta, bridgeToday));
@@ -492,7 +504,7 @@ export async function handleVrcIngest(req: Request, env: Env): Promise<Response>
             const changedWorld = prev.world_label !== worldLabel || prev.status === 'offline';
             ws.set(worldLabel, {
                 visits: cur.visits + (changedWorld ? 1 : 0),
-                seconds: cur.seconds + delta,
+                seconds: cur.seconds + Math.min(gapLimit, delta + closingDelta),
             });
         }
         const sortedWs = Array.from(ws).sort((a, b) => b[1].seconds - a[1].seconds).slice(0, 30);
@@ -513,6 +525,7 @@ export async function handleVrcIngest(req: Request, env: Env): Promise<Response>
             today_seconds: effectiveToday,
             _raw_bridge_today: bridgeToday,
             _raw_bridge_day: todayKey,
+            _bridge_closed_day: closedDay,
             daily_history: hist,
             world_stats: Object.fromEntries(sortedWs),
             _world_stats_policy: 2,

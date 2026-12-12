@@ -1,8 +1,8 @@
 import { Env } from './types';
 import { BodyReadError, getAppTz, jsonResponse, postMediaName, postMediaUrl, sanitizeHtml, withSecurityHeaders } from './security';
 import { getActiveSession } from './auth';
-import { getAdminContent, isPostPublishedNow, PostItem } from './content';
-import { readKind } from './db';
+import { getAdminContent, isPostPublishedNow } from './content';
+import { getPostMediaCandidates } from './db';
 import {
     handleDashboardPage,
     handleInstallPage,
@@ -57,7 +57,7 @@ async function servePostMedia(req: Request, env: Env, file: string): Promise<Res
     const session = await getActiveSession(req, env);
     if (!session) {
         const content = await getAdminContent(env);
-        const posts = content.posts_enabled ? await readKind<PostItem[]>(env.DB, 'posts', []) : [];
+        const posts = content.posts_enabled ? await getPostMediaCandidates(env.DB, file) : [];
         const tz = getAppTz(env);
         const src = `src="${postMediaUrl(file)}"`;
         const visible = Array.isArray(posts) && posts.some((post) => {

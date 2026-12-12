@@ -20,28 +20,33 @@ try {
     }
     $content = lh_public_content();
     $postsEnabled = !empty($content['posts_enabled']);
-    $posts = $postsEnabled ? lh_public_posts() : [];
     if ($action === 'post') {
         if (!$postsEnabled) {
             lh_json_response(['success' => false, 'message' => '帖子栏目暂未开启。'], 404);
         }
         $targetId = (string) ($_GET['id'] ?? '');
-        foreach ($posts as $post) {
-            if (($post['id'] ?? '') === $targetId) {
-                lh_json_response(['success' => true, 'data' => $post]);
-            }
-        }
+        $post = lh_public_post($targetId);
+        if ($post) lh_json_response(['success' => true, 'data' => $post]);
         lh_json_response(['success' => false, 'message' => '帖子不存在或尚未公开。'], 404);
     }
     if ($action === 'posts') {
         if (!$postsEnabled) {
             lh_json_response(['success' => false, 'message' => '帖子栏目暂未开启。'], 403);
         }
-        lh_json_response(['success' => true, 'data' => $posts]);
+        if (($_GET['summary'] ?? '') === '1') {
+            $limit = (string) ($_GET['limit'] ?? '20');
+            $offset = (string) ($_GET['offset'] ?? '0');
+            if (!preg_match('/^\d{1,2}$/D', $limit) || (int) $limit < 1 || (int) $limit > 50 || !preg_match('/^\d{1,8}$/D', $offset)) {
+                lh_json_response(['success' => false, 'message' => '分页参数无效。'], 422);
+            }
+            lh_json_response(['success' => true, 'data' => lh_public_posts((int) $limit, (int) $offset)]);
+        }
+        lh_json_response(['success' => true, 'data' => lh_public_posts()]);
     }
     if ($action !== 'index') {
         lh_json_response(['success' => false, 'message' => 'Unknown action.'], 400);
     }
+    $posts = $postsEnabled ? lh_public_posts() : [];
     $photoAlbums = !empty($content['module_switches']['photowall']) ? lh_read('photos') : [];
     $albums = array_map(static function (array $album): array {
         return array_intersect_key($album, array_flip(['id', 'title', 'description', 'date', 'photos', 'timeline']));

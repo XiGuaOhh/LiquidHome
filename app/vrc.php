@@ -179,6 +179,9 @@ function lh_vrc_public_status(array $cache, ?int $now = null, ?array $vrcSetting
         if (!$stealth && $showDuration) {
             $rawToday = lh_vrc_seconds($source['today_seconds'] ?? null, 86400);
             $todayHistKey = date('Y-m-d', $now);
+            if (($cache['_raw_bridge_today']['date'] ?? $todayHistKey) !== $todayHistKey) {
+                $rawToday = 0;
+            }
             $todayHist = max(0, min(86400, (int) ($cache['daily_history'][$todayHistKey] ?? 0)));
             $profile['today_seconds'] = ($rawToday === null && $todayHist === 0) ? null : max((int) ($rawToday ?? 0), $todayHist);
         } else {

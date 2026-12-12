@@ -262,7 +262,7 @@ function lh_db_test(array $cfg): array
     }
 }
 
-function lh_db_read_kind(string $kind, array $default = []): array
+function lh_db_read_payload(string $kind): ?string
 {
     $tables = lh_db_tables();
     try {
@@ -273,14 +273,22 @@ function lh_db_read_kind(string $kind, array $default = []): array
     } catch (PDOException $e) {
         $state = (string) $e->getCode();
         if ($state === '42S02' || stripos($e->getMessage(), 'no such table') !== false || stripos($e->getMessage(), 'Base table or view not found') !== false) {
-            return $default;
+            return null;
         }
         throw $e;
     }
-    if (!$row || !isset($row['payload'])) {
+    return isset($row['payload']) ? (string) $row['payload'] : null;
+}
+
+function lh_db_read_kind(string $kind, array $default = []): array
+{
+    $raw = lh_db_read_payload($kind);
+    if ($raw === null) {
+        if ($kind === 'photos' && is_file(lh_install_lock_path())) throw new RuntimeException('无法读取照片墙记录。');
         return $default;
     }
-    $decoded = json_decode((string) $row['payload'], true);
+    if ($kind === 'photos') return lh_decode_stored_albums($raw);
+    $decoded = json_decode($raw, true);
     return is_array($decoded) ? $decoded : $default;
 }
 
@@ -307,7 +315,12 @@ function lh_db_update_kind(string $kind, callable $mutator, bool $snapshot = fal
         $stmt->execute([$kind]);
         $row = $stmt->fetch();
         $existed = is_array($row) && isset($row['payload']);
-        $previous = $existed ? (json_decode((string) $row['payload'], true) ?: []) : [];
+        if ($kind === 'photos' && !$existed && is_file(lh_install_lock_path())) {
+            throw new RuntimeException('无法读取照片墙记录。');
+        }
+        $previous = !$existed ? [] : ($kind === 'photos'
+            ? lh_decode_stored_albums((string) $row['payload'])
+            : json_decode((string) $row['payload'], true));
         if (!is_array($previous)) {
             $previous = [];
         }

@@ -20,6 +20,8 @@ import {
     getAdminContent,
     getMusicTracks,
     getPublicContent,
+    getPublicPost,
+    getPublicPostPage,
     getPublicPosts,
     PostItem,
     sanitizeFavorabilityRules,
@@ -49,33 +51,10 @@ import {
     validateExternalUrl,
     verifyOrigin,
 } from '../security';
-import { sanitizeRestoredKind } from '../restore';
+import { favorabilityName, sanitizeRestoredKind } from '../restore';
+import { type AlbumItem, type PhotoItem, sanitizeAlbums } from '../photos';
 
 // ==================== Shared Types ====================
-
-interface PhotoItem {
-    url: string;
-    caption?: string;
-    thumbnail?: string;
-    preview_url?: string;
-}
-
-interface TimelineNode {
-    id: string;
-    date: string;
-    title: string;
-    description: string;
-    photos: PhotoItem[];
-}
-
-interface AlbumItem {
-    id: string;
-    title: string;
-    description: string;
-    date: string;
-    photos: PhotoItem[];
-    timeline?: TimelineNode[];
-}
 
 interface CarouselSettings {
     enabled: boolean;
@@ -91,8 +70,8 @@ interface CarouselSettings {
 
 async function buildCarouselCatalog(env: Env) {
     const albums = await readKind<AlbumItem[]>(env.DB, 'photos', []);
-    const outAlbums: Array<{ id: string; title: string; date: string; photo_count: number }> = [];
-    const outNodes: Array<{ key: string; album_id: string; album_title: string; title: string; date: string; photo_count: number }> = [];
+    const outNodes: Array<{ key: string; album_id: string; album_title: string; title: string; date: string; count: number; photo_count: number }> = [];
+    const outAlbums: Array<{ id: string; title: string; date: string; count: number; photo_count: number; nodes: typeof outNodes }> = [];
     const outPhotos: Array<{
         key: string;
         url: string;
@@ -112,51 +91,55 @@ async function buildCarouselCatalog(env: Env) {
         const albTitle = String(alb.title || '');
         let pIdx = 0;
         let albPhotoCount = 0;
+        const nodes: typeof outNodes = [];
         const addPhoto = async (ph: PhotoItem, nodeKey: string, nodeTitle: string) => {
+            const curIdx = pIdx++;
             if (!ph || !ph.url) return;
             const url = safeUrl(ph.url, true, false);
             if (!url) return;
             const key = await sha256Hex(url);
-            const curIdx = pIdx++;
+            const preview = safeUrl(ph.preview_url || '', true, false) || url;
+            const anchor = ph.id ? `&photo_id=${encodeURIComponent(ph.id)}` : '';
             albPhotoCount++;
             outPhotos.push({
                 key,
                 url,
-                preview_url: safeUrl(ph.preview_url || '', true, false),
-                thumbnail: safeUrl(ph.thumbnail || '', true, false),
+                preview_url: preview,
+                thumbnail: safeUrl(ph.thumbnail || '', true, false) || preview,
                 caption: String(ph.caption || ''),
                 album_id: albId,
                 album_title: albTitle,
                 node_key: nodeKey,
                 node_title: nodeTitle,
-                link: `photowall.html?album=${encodeURIComponent(albId)}&photo=${curIdx}`,
+                link: `photowall.html?album=${encodeURIComponent(albId)}&photo=${curIdx}${anchor}`,
             });
         };
 
-        for (const ph of Array.isArray(alb.photos) ? alb.photos : []) {
-            await addPhoto(ph, '', '');
-        }
         const tl = Array.isArray(alb.timeline) ? alb.timeline : [];
         for (let ni = 0; ni < tl.length; ni++) {
             const node = tl[ni];
             if (!node || typeof node !== 'object') continue;
             const nKey = await sha256Hex(`${albId}|${node.id || `node_${ni}`}`);
             const nTitle = String(node.title || '');
-            let nCount = 0;
+            const before = albPhotoCount;
             for (const ph of Array.isArray(node.photos) ? node.photos : []) {
                 await addPhoto(ph, nKey, nTitle);
-                nCount++;
             }
-            outNodes.push({
+            nodes.push({
                 key: nKey,
                 album_id: albId,
                 album_title: albTitle,
                 title: nTitle,
                 date: String(node.date || ''),
-                photo_count: nCount,
+                count: albPhotoCount - before,
+                photo_count: albPhotoCount - before,
             });
         }
-        outAlbums.push({ id: albId, title: albTitle, date: String(alb.date || ''), photo_count: albPhotoCount });
+        outNodes.push(...nodes);
+        for (const ph of Array.isArray(alb.photos) ? alb.photos : []) {
+            await addPhoto(ph, '', '未归档照片');
+        }
+        outAlbums.push({ id: albId, title: albTitle, date: String(alb.date || ''), count: albPhotoCount, photo_count: albPhotoCount, nodes });
     }
     return { albums: outAlbums, nodes: outNodes, photos: outPhotos };
 }
@@ -212,12 +195,20 @@ export async function handlePublicContent(req: Request, env: Env): Promise<Respo
     }
     if (action === 'posts') {
         if (!content.posts_enabled) return jsonResponse({ success: false, message: '帖子栏目暂未开启。' }, 403);
+        if (url.searchParams.get('summary') === '1') {
+            const limit = url.searchParams.get('limit') ?? '20';
+            const offset = url.searchParams.get('offset') ?? '0';
+            if (!/^\d{1,2}$/.test(limit) || +limit < 1 || +limit > 50 || !/^\d{1,8}$/.test(offset)) {
+                return jsonResponse({ success: false, message: '分页参数无效。' }, 422);
+            }
+            return jsonResponse({ success: true, data: await getPublicPostPage(env, +offset, +limit) });
+        }
         return jsonResponse({ success: true, data: await getPublicPosts(env) });
     }
     if (action === 'post') {
         const id = url.searchParams.get('id') || '';
         if (!content.posts_enabled) return jsonResponse({ success: false, message: '帖子栏目暂未开启。' }, 404);
-        const found = (await getPublicPosts(env)).find((p) => p.id === id);
+        const found = await getPublicPost(env, id);
         if (!found) return jsonResponse({ success: false, message: '帖子不存在或尚未公开。' }, 404);
         return jsonResponse({ success: true, data: found });
     }
@@ -239,14 +230,54 @@ export async function handlePublicContent(req: Request, env: Env): Promise<Respo
 
 // ==================== 2. photo-wall.php ====================
 
+async function cleanupAlbumMedia(env: Env, saved: AlbumItem[]): Promise<void> {
+    const candidates = new Map<string, string>();
+    const cutoff = Date.now() - 2 * 3600 * 1000;
+    let cursor: string | undefined;
+    do {
+        const page = await env.MEDIA.list({ prefix: 'uploads/photo_wall/', cursor });
+        for (const obj of page.objects) {
+            if (obj.uploaded.getTime() < cutoff) candidates.set(obj.key, obj.version);
+        }
+        cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+    if (!candidates.size) return;
+    const keep = (ph: PhotoItem) => {
+        for (const key of [ph.url, ph.thumbnail, ph.preview_url]) if (key) candidates.delete(key);
+    };
+    const protect = (albums: AlbumItem[]) => {
+        for (const album of albums) {
+            (album.photos || []).forEach(keep);
+            (album.timeline || []).forEach((node) => (node.photos || []).forEach(keep));
+        }
+    };
+    protect(saved);
+    if (!candidates.size) return;
+    const rows = await env.DB.prepare("SELECT id FROM lh_history WHERE kind = 'photos'").all<{ id: string }>();
+    for (const row of rows.results) {
+        const snap = await getHistoryEntry(env, row.id);
+        if (!snap || snap.kind !== 'photos' || !Array.isArray(snap.data)
+            || await sha256Hex(JSON.stringify(snap.data)) !== snap.checksum) return;
+        protect(snap.data as AlbumItem[]);
+        if (!candidates.size) return;
+    }
+    const current = await readKind<AlbumItem[] | null>(env.DB, 'photos', null);
+    if (JSON.stringify(current) !== JSON.stringify(saved)) return;
+    for (const [key, version] of candidates) {
+        const latest = await env.MEDIA.head(key);
+        if (latest && latest.version === version) await env.MEDIA.delete(key);
+    }
+}
+
 export async function handlePhotoWall(req: Request, env: Env): Promise<Response> {
     if (req.method === 'GET') {
         if (!(await getPublicContent(env)).module_switches.photowall) {
             const auth = await requireAdmin(req, env);
             if (!auth.ok) return jsonResponse({ success: false, message: '照片墙暂未开启。' }, 404);
         }
-        const albums = await readKind<AlbumItem[]>(env.DB, 'photos', []);
-        return jsonResponse({ success: true, data: Array.isArray(albums) ? albums : [] });
+        const albums = await readKind<AlbumItem[] | null>(env.DB, 'photos', null);
+        if (!Array.isArray(albums)) return jsonResponse({ success: false, message: '相册格式无效。' }, 503);
+        return jsonResponse({ success: true, data: albums, version: await sha256Hex(JSON.stringify(albums)) });
     }
     if (req.method !== 'POST') return jsonResponse({ success: false, message: 'Method Not Allowed' }, 405);
 
@@ -286,7 +317,7 @@ export async function handlePhotoWall(req: Request, env: Env): Promise<Response>
                 httpMetadata: { contentType: det.mime },
             });
 
-            const item: PhotoItem = { url: origKey, caption: '' };
+            const item: PhotoItem = { id: `photo_${id}`, url: origKey, caption: '' };
 
             const thEntry = thumbFiles[i];
             if (thEntry && typeof thEntry !== 'string') {
@@ -323,98 +354,35 @@ export async function handlePhotoWall(req: Request, env: Env): Promise<Response>
     const auth = await requireAdminWrite(req, env, String(body.csrf_token || ''));
     if (!auth.ok) return auth.response;
 
-    if (!Array.isArray(body.albums)) return jsonResponse({ success: false, message: '参数格式无效。' }, 422);
-
-    const sanitizePhoto = (p: unknown): PhotoItem | null => {
-        if (!p || typeof p !== 'object') return null;
-        const r = p as Record<string, unknown>;
-        const u = safeUrl(r.url, true, false);
-        if (!u) return null;
-        const item: PhotoItem = { url: u, caption: limitStr(r.caption || '', 200) };
-        const th = safeUrl(r.thumbnail, true, false);
-        const pv = safeUrl(r.preview_url, true, false);
-        if (th) item.thumbnail = th;
-        if (pv) item.preview_url = pv;
-        return item;
-    };
-
-    const cleanAlbums: AlbumItem[] = [];
-    for (const rawAlb of body.albums.slice(0, 100)) {
-        if (!rawAlb || typeof rawAlb !== 'object') continue;
-        const a = rawAlb as Record<string, unknown>;
-        const title = limitStr(a.title || '', 100);
-        if (!title) return jsonResponse({ success: false, message: '相册标题不能为空。' }, 422);
-        const albId = limitStr(String(a.id || `album_${randomHex(6)}`).replace(/[^a-zA-Z0-9_-]/g, ''), 60) || `album_${randomHex(6)}`;
-        const photos = (Array.isArray(a.photos) ? a.photos : []).slice(0, 1000).map(sanitizePhoto).filter((x): x is PhotoItem => Boolean(x));
-        const timeline: TimelineNode[] = [];
-        for (const rawNode of (Array.isArray(a.timeline) ? a.timeline : []).slice(0, 300)) {
-            if (!rawNode || typeof rawNode !== 'object') continue;
-            const n = rawNode as Record<string, unknown>;
-            const nTitle = limitStr(n.title || '', 100);
-            if (!nTitle) return jsonResponse({ success: false, message: '时间线节点标题不能为空。' }, 422);
-            timeline.push({
-                id: limitStr(String(n.id || `node_${randomHex(6)}`).replace(/[^a-zA-Z0-9_-]/g, ''), 60) || `node_${randomHex(6)}`,
-                date: limitStr(n.date || '', 30),
-                title: nTitle,
-                description: limitStr(n.description || '', 500),
-                photos: (Array.isArray(n.photos) ? n.photos : []).slice(0, 1000).map(sanitizePhoto).filter((x): x is PhotoItem => Boolean(x)),
-            });
-        }
-        cleanAlbums.push({
-            id: albId,
-            title,
-            description: limitStr(a.description || '', 300),
-            date: limitStr(a.date || '', 30),
-            photos,
-            timeline,
-        });
+    if (!body.version || typeof body.version !== 'string') {
+        return jsonResponse({ success: false, message: '请先重新读取相册，再提交更改。' }, 409);
+    }
+    let cleanAlbums: AlbumItem[];
+    try {
+        cleanAlbums = sanitizeAlbums(body.albums);
+    } catch (err) {
+        return jsonResponse({ success: false, message: (err as Error).message }, 422);
     }
 
-    await updateKind(env.DB, 'photos', [], () => cleanAlbums, true, '保存照片墙前', env.MEDIA);
+    const conflict = new Error('相册已在其他窗口更新。草稿仍在本页，请另开窗口读取最新版后合并。');
+    try {
+        // updateKind 会在 D1 并发写冲突后重读并再次执行版本检查。
+        await updateKind<AlbumItem[] | null>(env.DB, 'photos', null, async (previous) => {
+            if (!previous || await sha256Hex(JSON.stringify(previous)) !== body.version) throw conflict;
+            return cleanAlbums;
+        }, true, '保存照片墙前', env.MEDIA);
+    } catch (error) {
+        if (error === conflict) return jsonResponse({ success: false, message: conflict.message }, 409);
+        throw error;
+    }
 
-    // 清理 R2 中既不被当前相册引用、也不被任意有效历史快照引用的旧文件（2 小时内的临时未保存文件保留）
-    const referenced = new Set<string>();
-    const collect = (ph: PhotoItem) => {
-        for (const key of [ph.url, ph.thumbnail, ph.preview_url]) {
-            if (key && key.startsWith('uploads/photo_wall/')) referenced.add(key);
-        }
-    };
-    for (const alb of cleanAlbums) {
-        alb.photos.forEach(collect);
-        (alb.timeline || []).forEach((n) => n.photos.forEach(collect));
-    }
-    const snapRows = await env.DB
-        .prepare("SELECT id FROM lh_history WHERE kind = 'photos' ORDER BY created_unix DESC LIMIT 40")
-        .all<{ id: string }>();
-    for (const row of snapRows.results || []) {
-        try {
-            const snapEntry = await getHistoryEntry(env, row.id);
-            if (snapEntry && Array.isArray(snapEntry.data)) {
-                for (const alb of snapEntry.data as AlbumItem[]) {
-                    (Array.isArray(alb?.photos) ? alb.photos : []).forEach(collect);
-                    (Array.isArray(alb?.timeline) ? alb.timeline : []).forEach((n) => {
-                        (Array.isArray(n?.photos) ? n.photos : []).forEach(collect);
-                    });
-                }
-            }
-        } catch {
-            // 忽略单个损坏快照，避免阻断正常保存
-        }
-    }
-    const cutoff = Date.now() - 2 * 3600 * 1000;
-    let cursor: string | undefined;
-    do {
-        const listed = await env.MEDIA.list({ prefix: 'uploads/photo_wall/', cursor });
-        for (const obj of listed.objects) {
-            if (!referenced.has(obj.key) && obj.uploaded.getTime() < cutoff) {
-                await env.MEDIA.delete(obj.key);
-            }
-        }
-        cursor = listed.truncated ? listed.cursor : undefined;
-    } while (cursor);
+    // 清理失败不改变已经提交的保存结果。引用不完整时保留全部候选文件。
+    await cleanupAlbumMedia(env, cleanAlbums).catch(() => {
+        console.warn('[LiquidHome Worker] Photo cleanup skipped.');
+    });
 
     await logOperation(env, getClientIpAddress(req), auth.session.username, 'save_photo_wall', `${cleanAlbums.length} 本相册`, 'ok');
-    return jsonResponse({ success: true, message: '照片墙已保存。', data: cleanAlbums });
+    return jsonResponse({ success: true, message: '照片墙已保存。', data: cleanAlbums, version: await sha256Hex(JSON.stringify(cleanAlbums)) });
 }
 
 // ==================== 3. save-background.php ====================
@@ -444,9 +412,11 @@ export async function handleSaveBackground(req: Request, env: Env): Promise<Resp
         const det = detectImageType(bytes);
         if (!det) return jsonResponse({ success: false, message: '仅支持 JPG/PNG/GIF/WebP 图片。' }, 422);
         newUploadedKey = `uploads/backgrounds/bg_${randomHex(8)}.${det.ext}`;
-        await env.MEDIA.put(newUploadedKey, stripImageMetadata(bytes, det.mime), {
+        const uploaded = await env.MEDIA.put(newUploadedKey, stripImageMetadata(bytes, det.mime), {
+            onlyIf: { etagDoesNotMatch: '*' },
             httpMetadata: { contentType: det.mime },
         });
+        if (!uploaded) throw new Error('背景图片文件名冲突，请重试。');
         bgImage = newUploadedKey;
     } else if (fd.has('image_url')) {
         const rawUrl = String(fd.get('image_url') || '').trim();
@@ -920,7 +890,7 @@ export async function handleFavorability(req: Request, env: Env): Promise<Respon
             if (!(await checkRateLimit(env.DB, 'favorability_query', ip, 30, 60))) {
                 return jsonResponse({ success: false, message: '操作过于频繁，请稍后再试。' }, 429);
             }
-            const q = limitStr(url.searchParams.get('username') || '', 100).toLowerCase();
+            const q = favorabilityName(url.searchParams.get('username')).toLowerCase();
             if (!q) return jsonResponse({ success: true, found: false, rules });
             const list = await readKind<FavRecord[]>(env.DB, 'favorability', []);
             const found = (Array.isArray(list) ? list : []).find((f) => f && String(f.username || '').toLowerCase() === q);
@@ -1012,11 +982,14 @@ export async function handleFavorability(req: Request, env: Env): Promise<Respon
     }
 
     if (action === 'save') {
-        const username = limitStr(body.username || '', 100);
-        if (!username) return jsonResponse({ success: false, message: '用户名不能为空。' }, 422);
+        const username = favorabilityName(body.username);
+        if (!username) return jsonResponse({ success: false, message: '用户名不能为空或超过 100 个字符。' }, 422);
         const score = Math.max(-1, Math.min(100, Math.trunc(Number(body.score ?? 60))));
         const date = limitStr(body.update_date || today, 30) || today;
-        const orig = limitStr(body.original_username || '', 100);
+        const orig = favorabilityName(body.original_username);
+        if (!orig && String(body.original_username ?? '').trim()) {
+            return jsonResponse({ success: false, message: '原用户名超过 100 个字符。' }, 422);
+        }
 
         let conflict = false;
         const updated = await updateKind<FavRecord[]>(
@@ -1053,7 +1026,7 @@ export async function handleFavorability(req: Request, env: Env): Promise<Respon
     }
 
     if (action === 'delete') {
-        const username = limitStr(body.username || '', 100).toLowerCase();
+        const username = favorabilityName(body.username).toLowerCase();
         let found = false;
         const updated = await updateKind<FavRecord[]>(
             env.DB,
@@ -1492,7 +1465,7 @@ export async function handleNeteasePublic(req: Request, env: Env): Promise<Respo
             const trackCookie = st.use_cookie_for_tracks === true ? (st.cookie || '') : '';
             const [uRes, lRes] = await Promise.all([
                 callNeteaseApi(env, st.endpoint, 'song/url/v1', { id, level: 'standard', unblock: 'false' }, trackCookie),
-                callNeteaseApi(env, st.endpoint, 'lyric', { id }),
+                callNeteaseApi(env, st.endpoint, 'lyric', { id }).catch(() => null),
             ]);
             const latest = await readKind<NeteaseState>(env.DB, 'netease', defaultNeteaseState());
             if (latest.revision !== st.revision) {
@@ -1507,7 +1480,7 @@ export async function handleNeteasePublic(req: Request, env: Env): Promise<Respo
                     message: '该曲目暂不提供可播直链（可能需 VIP 或无版权）。',
                 }, 422);
             }
-            const lyrics = String((lRes.lrc as Record<string, unknown> | undefined)?.lyric || '');
+            const lyrics = String((lRes?.lrc as Record<string, unknown> | undefined)?.lyric || '');
             const trial = Boolean(uItem?.freeTrialInfo);
             return jsonResponse({ success: true, data: { url: songUrl, lyrics, trial } });
         } catch (e) {
@@ -1586,8 +1559,12 @@ export async function handleContentHistory(req: Request, env: Env): Promise<Resp
     if (!auth.ok) return auth.response;
 
     if (action === 'checkpoint') {
-        const ids = await createCheckpoint(env, '手动保存检查点');
-        return jsonResponse({ success: true, data: ids, message: ids.length ? `已保存 ${ids.length} 项变更检查点。` : '当前各板块均与最新快照一致，无需重复保存。' });
+        const checkpoint = await createCheckpoint(env, '手动保存检查点');
+        const { created, unchanged, skipped } = checkpoint;
+        const message = skipped.length
+            ? `已保存 ${created.length} 项，${unchanged.length} 项无变化。${skipped.map(k => k === 'posts' ? '文章' : k).join('、')}超过 20 MiB，本次未创建检查点。`
+            : created.length ? `已保存 ${created.length} 项变更检查点。` : '当前各板块均与最新快照一致，无需重复保存。';
+        return jsonResponse({ success: !skipped.length, data: created, checkpoint, message });
     }
     if (action === 'restore') {
         const id = String(body.id || '');

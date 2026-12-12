@@ -176,7 +176,7 @@
         window.SiteUX.fetchJson('admin/public-content.php?action=music').then(function (result) {
             (result.data || []).forEach(function (song) { annotations[song.url] = song.lyrics || ''; }); renderLyrics();
         }).catch(function () { panel.querySelector('.music-tools-status').textContent = '歌词暂时无法读取，歌单仍可使用。'; });
-        document.getElementById('musicAudio').addEventListener('timeupdate', updateLyrics);
+        document.getElementById('musicPlayer').addEventListener('timeupdate', updateLyrics, true);
         document.addEventListener('sitemusicchange', function () { renderPlaylist(); renderLyrics(); });
         document.addEventListener('sitemusicplaylistchange', function () { renderAlbums(); renderPlaylist(); renderLyrics(); });
         document.addEventListener('sitemusiclyrics', renderLyrics);

@@ -54,7 +54,51 @@
     var unavailableTrackIds = {};
     var consecutiveUnavailable = 0;
 
+    // A MediaElementSource permanently routes its element through Web Audio.
+    // Only use the analyser on CORS-mode loads. Keep a separate, never-connected
+    // element for direct links whose server does not authorize a CORS request.
+    var corsAudio = audio;
+    var nativeAudio = document.createElement('audio');
+    nativeAudio.preload = 'metadata';
     audio.volume = DEFAULT_VOLUME;
+
+    function onAudio(name, handler) {
+        [corsAudio, nativeAudio].forEach(function (element) {
+            element.addEventListener(name, function (event) {
+                if (element === audio) handler(event);
+            });
+        });
+    }
+
+    function useAudio(next) {
+        if (next === audio) return;
+        var previous = audio;
+        audio = next;
+        if (restoreListener) {
+            previous.removeEventListener('loadedmetadata', restoreListener);
+            audio.addEventListener('loadedmetadata', restoreListener);
+        }
+        previous.pause();
+        previous.removeAttribute('src');
+        previous.load();
+        previous.removeAttribute('id');
+        audio.id = 'musicAudio';
+        audio.volume = previous.volume;
+        audio.muted = previous.muted;
+        previous.replaceWith(audio);
+        updatePlayState(false);
+        cancelAnimationFrame(progressRAF);
+        window.__audioAnalyserState = audio === corsAudio && analyser
+            ? { analyser: analyser, data: analyserData, context: audioContext } : null;
+    }
+
+    function retryNative() {
+        if (audio !== corsAudio || !audio.getAttribute('src')) return false;
+        var url = audio.src;
+        useAudio(nativeAudio);
+        audio.src = url;
+        return true;
+    }
 
     function readPlayerState() {
         try {
@@ -193,7 +237,7 @@
     }
 
     function initAudioReactiveState() {
-        if (analyser) return;
+        if (audio !== corsAudio || analyser) return;
         try {
             audioContext = new (window.AudioContext || window.webkitAudioContext)();
             analyser = audioContext.createAnalyser();
@@ -239,8 +283,10 @@
 
         titleEl.textContent = song.name;
         artistEl.textContent = song.artist;
-        if (song.provider === 'netease') { audio.crossOrigin = 'anonymous'; audio.removeAttribute('src'); audio.load(); }
-        else { audio.removeAttribute('crossorigin'); audio.src = song.url; }
+        useAudio(corsAudio);
+        audio.crossOrigin = 'anonymous';
+        if (song.provider === 'netease') { audio.removeAttribute('src'); audio.load(); }
+        else audio.src = song.url;
         document.dispatchEvent(new CustomEvent('sitemusicchange', { detail: { song: song, index: plIdx } }));
         if (restoredState && restoredState.index === plIdx && restoredState.time > 0) {
             var restoreTime = restoredState.time;
@@ -323,7 +369,12 @@
         }
         return ready.then(function () {
             if (request !== playRequest || epoch !== songEpoch) return false;
-            return audio.play().then(function () { return true; });
+            return audio.play().catch(function (error) {
+                if (request !== playRequest || epoch !== songEpoch) throw error;
+                if (error.name === 'NotAllowedError' || error.name === 'AbortError') throw error;
+                if ((audio.error || error.name === 'NotSupportedError') && retryNative()) return audio.play();
+                throw error;
+            }).then(function () { return request === playRequest && epoch === songEpoch; });
         }).then(function(played) {
             if (!played) return false;
             autoplayRetryPending = false;
@@ -422,12 +473,16 @@
         volumeSlider.style.background = 'linear-gradient(90deg, var(--site-spectrum-glow) 0 ' + value + '%, rgba(255,255,255,.16) ' + value + '% 100%)';
     }
 
-    function updateProgress() {
+    function paintProgress() {
         if (audio.duration && isFinite(audio.duration)) {
             var pct = (audio.currentTime / audio.duration) * 100;
             progressBar.style.transform = 'scaleX(' + (pct / 100) + ')';
             if (progressDot) progressDot.style.left = 'calc(' + pct + '% - 5px)';
         }
+    }
+
+    function updateProgress() {
+        paintProgress();
         if (isPlaying) progressRAF = requestAnimationFrame(updateProgress);
     }
 
@@ -464,7 +519,7 @@
             muteBtn.title = audio.muted ? '恢复声音' : '静音';
             savePlayerState(true);
         });
-        audio.addEventListener('volumechange', function() {
+        onAudio('volumechange', function() {
             if (!audio.muted) {
                 volumeSlider.value = Math.round(audio.volume * 100);
                 paintVolume(volumeSlider.value);
@@ -476,18 +531,18 @@
         if (volumeControl && !volumeControl.contains(event.target)) volumeControl.classList.remove('open');
     });
 
-    audio.addEventListener('play', function() {
+    onAudio('play', function() {
         updatePlayState(true);
         cancelAnimationFrame(progressRAF);
         progressRAF = requestAnimationFrame(updateProgress);
         savePlayerState(true);
     });
-    audio.addEventListener('pause', function() {
+    onAudio('pause', function() {
         updatePlayState(false);
         cancelAnimationFrame(progressRAF);
         savePlayerState(true);
     });
-    audio.addEventListener('ended', function() {
+    onAudio('ended', function() {
         if (playMode === 'single') {
             audio.currentTime = 0;
             play(false);
@@ -508,9 +563,15 @@
         loadSong('next');
         play(false);
     });
-    audio.addEventListener('seeked', updateProgress);
-    audio.addEventListener('error', function () {
-        if (!audio.getAttribute('src')) return;
+    onAudio('seeked', paintProgress);
+    onAudio('error', function () {
+        // Pending play() handles its own rejection. Metadata preloads can fail before play().
+        if (!audio.getAttribute('src') || playPending) return;
+        var resume = isPlaying;
+        if (retryNative()) {
+            if (resume) play(false);
+            return;
+        }
         resolvedUntil = 0;
         var cur = playlist[plIdx];
         if (cur && cur.provider === 'netease') {
@@ -521,8 +582,8 @@
             }
         }
     });
-    audio.addEventListener('timeupdate', function() { savePlayerState(false); });
-    audio.addEventListener('volumechange', function() { savePlayerState(false); });
+    onAudio('timeupdate', function() { savePlayerState(false); });
+    onAudio('volumechange', function() { savePlayerState(false); });
     window.addEventListener('pagehide', function() { savePlayerState(true); });
 
     if (progressWrap) {

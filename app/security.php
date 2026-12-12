@@ -41,7 +41,7 @@ function lh_json_response(array $payload, int $status = 200): void
     exit;
 }
 
-function lh_read_json_body(int $maxBytes = 65536): array
+function lh_read_json_body(int $maxBytes = 65536, ?callable $checkShape = null): array
 {
     $raw = @file_get_contents('php://input', false, null, 0, $maxBytes + 1);
     if ($raw === false || strlen($raw) > $maxBytes) {
@@ -50,6 +50,8 @@ function lh_read_json_body(int $maxBytes = 65536): array
     if (trim($raw) === '') {
         return [];
     }
+    // Preserve the distinction between an empty JSON object and an empty list for full replacements.
+    if ($checkShape !== null) $checkShape(json_decode($raw));
     $data = json_decode($raw, true);
     if (!is_array($data)) {
         throw new InvalidArgumentException('请求体 JSON 格式无效。');
@@ -194,10 +196,15 @@ function lh_rate_check(string $action, int $limit, int $windowSeconds, ?string $
 {
     $actor = $subject ?? lh_client_ip();
     $key = hash_hmac('sha256', $action . '|' . $actor, lh_secret());
+    return lh_reserve_rate_key($key, $limit, $windowSeconds, $extendWindow);
+}
+
+function lh_reserve_rate_key(string $key, int $limit, int $windowSeconds, bool $extendWindow, bool $install = false): array
+{
     $allowed = false;
     $remaining = 0;
 
-    lh_update('limits', static function (array $limits) use ($key, $limit, $windowSeconds, $extendWindow, &$allowed, &$remaining): array {
+    $reserve = static function (array $limits) use ($key, $limit, $windowSeconds, $extendWindow, &$allowed, &$remaining): array {
         $now = time();
         foreach ($limits as $id => $entry) {
             if (!is_array($entry) || (int) ($entry['until'] ?? 0) < $now) {
@@ -221,7 +228,12 @@ function lh_rate_check(string $action, int $limit, int $windowSeconds, ?string $
         $remaining = max(0, $limit - $count);
         $limits[$key] = $entry;
         return $limits;
-    });
+    };
+    if ($install) {
+        lh_update_local_file(LH_STORAGE_DIR . '/.install_limits.json', 'install_limits', $reserve);
+    } else {
+        lh_update('limits', $reserve);
+    }
 
     return ['allowed' => $allowed, 'remaining' => $remaining];
 }

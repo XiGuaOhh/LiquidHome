@@ -23,12 +23,21 @@ npm run cf:dev         # 启动本地沙盒预览
 
 ### PHP 端与演示站校验（PHP 8.3+，含 gd / mbstring / openssl / fileinfo / pdo_sqlite / zip）
 ```bash
-find app public -type f -name '*.php' -print0 | xargs -0 -n1 php -l
+find app public scripts -type f -name '*.php' -print0 | xargs -0 -n1 php -l
 node scripts/ci-e2e.mjs
 node scripts/build-demo.mjs dist-demo
 ```
 
-> 推送前建议至少确保 `npm run cf:typecheck`、`npm run cf:e2e` 与 `node scripts/ci-e2e.mjs` 在修改对应模块时全部通过。
+### 跨运行时回归测试
+
+安装锁文件中的依赖后，使用 Node.js 22.13+、PHP 8.3、Git Bash 或 Bash 运行下面的命令。桥接测试使用 Python 3，在 Windows 上可以把 python3 换成 python。
+
+~~~bash
+npm test
+python3 -I -B scripts/bridge-regression.py
+~~~
+
+测试在仓库内建立独立临时目录。端到端测试使用全新文件存储、SQLite 和 Wrangler 本地 D1/R2，互换 PHP 与 Workers 导出的备份，并检查外层哨兵文件。详细的覆盖范围和兼容边界见[回归说明](docs/review-regressions.md)。
 
 ## 3. 提交与 PR 规范
 

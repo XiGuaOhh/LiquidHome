@@ -10,6 +10,7 @@ LiquidHome 云端 VRChat 状态监控服务（适用于 1Panel / Docker 容器�
 
 from __future__ import annotations
 
+import datetime
 import getpass
 import json
 import os
@@ -200,29 +201,41 @@ def sign_and_post(endpoint: str, secret: str, payload: dict[str, Any], action: s
 
 
 class UsageTracker:
-    def __init__(self) -> None:
+    def __init__(self, poll_seconds: int = 120) -> None:
+        self.max_gap = max(600, min(poll_seconds, 3600) * 2)
         self.file = usage_path()
         raw = load_json(self.file, {})
+        self.previous_day = raw.get("previousDay")
         self.date = str(raw.get("date") or time.strftime("%Y-%m-%d"))
         self.today_seconds = max(0, int(raw.get("todaySeconds", 0)))
         self.session_seconds = 0
         self.last_online_ts: float | None = None
 
     def update(self, is_online: bool, now_ts: float) -> tuple[int, int]:
-        today = time.strftime("%Y-%m-%d", time.localtime(now_ts))
+        now = datetime.datetime.fromtimestamp(now_ts)
+        today = now.date().isoformat()
+        elapsed = 0
+        if is_online and self.last_online_ts is not None:
+            elapsed = min(self.max_gap, max(0, int(now_ts) - int(self.last_online_ts)))
+        today_delta = elapsed
         if today != self.date:
+            midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            today_delta = min(elapsed, max(0, int(now_ts) - int(midnight.timestamp())))
+            before_midnight = elapsed - today_delta
+            # Repeat the closing total until tomorrow so a lost heartbeat is harmless.
+            self.previous_day = {
+                "date": self.date,
+                "seconds": min(86400, self.today_seconds + before_midnight),
+                "delta": before_midnight,
+            } if before_midnight else None
             self.date = today
             self.today_seconds = 0
-        if is_online:
-            if self.last_online_ts is not None and now_ts >= self.last_online_ts:
-                delta = min(int(now_ts - self.last_online_ts), 600)
-                self.today_seconds = min(86400, self.today_seconds + delta)
-                self.session_seconds = min(864000, self.session_seconds + delta)
-            self.last_online_ts = now_ts
-        else:
-            self.last_online_ts = None
-            self.session_seconds = 0
-        atomic_write_json(self.file, {"date": self.date, "todaySeconds": self.today_seconds})
+        self.today_seconds = min(86400, self.today_seconds + today_delta)
+        self.session_seconds = min(864000, self.session_seconds + elapsed) if is_online else 0
+        self.last_online_ts = now_ts if is_online else None
+        atomic_write_json(self.file, {
+            "date": self.date, "todaySeconds": self.today_seconds, "previousDay": self.previous_day,
+        })
         return self.session_seconds, self.today_seconds
 
 
@@ -240,7 +253,7 @@ class VrcMonitor:
 
         self.session: requests.Session | None = None
         self.session_mtime: float = -1.0
-        self.usage = UsageTracker()
+        self.usage = UsageTracker(self.poll_seconds)
         self.world_cache: dict[str, tuple[float, str]] = {}
         self.groups_cache: tuple[float, list[dict[str, str]]] = (0.0, [])
         self.last_friend_sync: float = 0.0
@@ -414,6 +427,8 @@ class VrcMonitor:
             "groups": groups,
             "session_seconds": session_sec,
             "today_seconds": today_sec,
+            "previous_day": self.usage.previous_day,
+            "poll_interval_seconds": self.poll_seconds,
             "ttl_seconds": ttl,
         }
         code, res = sign_and_post(self.endpoint, self.secret, payload)

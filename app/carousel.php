@@ -65,7 +65,8 @@ function lh_carousel_catalog(): array
                     'album_title' => $title,
                     'node_key'    => $nodeKey,
                     'node_title'  => $nodeTitle,
-                    'link'        => 'photowall.html?album=' . rawurlencode($id) . '&photo=' . $index,
+                    'link'        => 'photowall.html?album=' . rawurlencode($id) . '&photo=' . $index
+                        . (isset($photo['id']) ? '&photo_id=' . rawurlencode((string) $photo['id']) : ''),
                 ];
                 $total++;
                 $count++;

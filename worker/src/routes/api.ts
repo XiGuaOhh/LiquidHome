@@ -15,6 +15,7 @@ import {
     logOperation,
     readKind,
     snapshotKindBeforeRestore,
+    purgeHistoryObjects,
     togglePostPin,
     updateKind,
     upsertPost,
@@ -59,7 +60,7 @@ import {
     timingSafeEqual,
     verifyOrigin,
 } from '../security';
-import { sanitizeRestoredKind } from '../restore';
+import { markdownSource, postTags, sanitizeRestoredKind } from '../restore';
 import { buildVrcPublicStatus, getVrcIngestSecret, VrcStoredState } from './vrc';
 
 interface MsgItem {
@@ -160,11 +161,12 @@ export async function handleApiRoute(req: Request, env: Env): Promise<Response> 
                     }
                 }
                 const dayRec = stats?.[today];
-                const hashes = Array.isArray(dayRec?.uv_hashes) ? dayRec.uv_hashes.slice(0, 15_000) : [];
+                const hashes = Array.isArray(dayRec?.uv_hashes) ? [...dayRec.uv_hashes] : [];
+                const previous = hashes.length;
                 if (hashes.length < 15_000 && !hashes.includes(visitorHash)) {
                     hashes.push(visitorHash);
                 }
-                next[today] = { pv: Number(dayRec?.pv || 0) + 1, uv_hashes: hashes };
+                next[today] = { pv: Number(dayRec?.pv || 0) + 1, uv_hashes: hashes, uv_count: uniqueVisitors(dayRec) + hashes.length - previous };
                 return next;
             },
             false
@@ -510,7 +512,10 @@ export async function handleApiRoute(req: Request, env: Env): Promise<Response> 
         if (action === 'upload_avatar') {
             const img = await readImageFile('avatar', 5 * 1024 * 1024);
             const relPath = `uploads/avatars/avatar_${randomHex(8)}.${img.ext}`;
-            await env.MEDIA.put(relPath, img.bytes, { httpMetadata: { contentType: img.mime } });
+            const uploaded = await env.MEDIA.put(relPath, img.bytes, {
+                onlyIf: { etagDoesNotMatch: '*' }, httpMetadata: { contentType: img.mime },
+            });
+            if (!uploaded) throw new Error('头像文件名冲突，请重试。');
             let oldAvatar = '';
             await updateKind(
                 env.DB,
@@ -594,19 +599,12 @@ export async function handleApiRoute(req: Request, env: Env): Promise<Response> 
             const b = jsonBody || {};
             const title = limitStr(b.title || '', 150);
             if (!title) return jsonResponse({ success: false, message: '文章标题不能为空。' }, 422);
-            const rawId = String(b.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
-            const id = limitStr(rawId || `post_${randomHex(6)}`, 60);
+            const id = b.id == null || b.id === '' ? 'post_' + randomHex(6) : b.id;
+            if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,120}$/.test(id)) throw new Error('文章 ID 无效。');
             const nowStr = formatLocalDateTime(Date.now(), tz);
             const format = b.format === 'markdown' ? 'markdown' : 'html';
             const postType = ['article', 'moment', 'note'].includes(String(b.post_type)) ? String(b.post_type) : 'article';
-            const tags: string[] = [];
-            if (Array.isArray(b.tags)) {
-                for (const t of b.tags) {
-                    const s = limitStr(t, 30);
-                    if (s && !tags.includes(s)) tags.push(s);
-                    if (tags.length >= 12) break;
-                }
-            }
+            const tags = postTags(b.tags ?? []);
             const coverRaw = safeUrl(b.cover, true, false);
             const existingPost = await getPostById(env.DB, id);
             const savedPost: PostItem = {
@@ -616,7 +614,7 @@ export async function handleApiRoute(req: Request, env: Env): Promise<Response> 
                 category: limitStr(b.category || '默认', 40) || '默认',
                 post_type: postType,
                 format,
-                content_md: format === 'markdown' ? limitStr(b.content_md || '', 200000) : '',
+                content_md: format === 'markdown' ? markdownSource(b.content_md ?? '') : '',
                 content: sanitizeHtml(b.content || ''),
                 cover: coverRaw,
                 created_at: existingPost?.created_at || nowStr,
@@ -815,18 +813,25 @@ export async function handleApiRoute(req: Request, env: Env): Promise<Response> 
                 return jsonResponse({ success: false, message: '请上传备份文件或选择已有备份。' }, 422);
             }
 
-            let parsed: { format?: string; checksum?: string; data?: Record<string, unknown> };
+            let parsed: { format?: string; format_version?: number; checksum?: string; data?: Record<string, unknown> };
             try {
                 parsed = JSON.parse(rawJson);
             } catch {
                 return jsonResponse({ success: false, message: '备份文件 JSON 解析失败。' }, 422);
             }
-            if (!parsed || parsed.format !== 'liquidhome-backup-v1' || !parsed.data || typeof parsed.data !== 'object' || Array.isArray(parsed.data)) {
+            if (!parsed || parsed.format !== 'liquidhome-backup-v1' || (parsed.format_version ?? 1) !== 1 || !parsed.data || typeof parsed.data !== 'object' || Array.isArray(parsed.data)) {
                 return jsonResponse({ success: false, message: '不支持的备份文件格式。' }, 422);
             }
-            const actualSum = await sha256Hex(JSON.stringify(parsed.data));
-            if (typeof parsed.checksum !== 'string' || !/^[a-f0-9]{64}$/.test(parsed.checksum) || !timingSafeEqual(parsed.checksum, actualSum)) {
-                return jsonResponse({ success: false, message: '备份校验和（checksum）不匹配，文件可能已损坏。' }, 422);
+            // Older v1 bundles did not declare a source. Verify before normalizing any fields.
+            if (typeof parsed.checksum !== 'string' || !/^[a-f0-9]{64}$/.test(parsed.checksum)) {
+                return jsonResponse({ success: false, message: '备份缺少有效校验和。' }, 422);
+            }
+            if (!timingSafeEqual(parsed.checksum, await sha256Hex(JSON.stringify(parsed.data)))) {
+                const phpJson = JSON.stringify(parsed.data, null, 4)
+                    .replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+                if (!timingSafeEqual(parsed.checksum, await sha256Hex(phpJson))) {
+                    return jsonResponse({ success: false, message: '备份校验和不匹配，请检查文件完整性及来源版本。' }, 422);
+                }
             }
 
             const staged: Array<[string, unknown]> = [];
@@ -846,6 +851,8 @@ export async function handleApiRoute(req: Request, env: Env): Promise<Response> 
                 }
             }
             await writeKindsAtomic(env.DB, staged);
+            // 整站恢复只清理一次队列，避免按栏目消耗 D1 查询额度。
+            await purgeHistoryObjects(env.DB, env.MEDIA);
             await logOperation(env, ip, session.username, 'restore_backup', existingFile || 'uploaded', 'ok');
             return jsonResponse({ success: true, message: '备份已恢复，恢复前的数据已自动存入历史快照。' });
         }

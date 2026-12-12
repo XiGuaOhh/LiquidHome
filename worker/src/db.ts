@@ -5,11 +5,13 @@ import {
     Env,
 } from './types';
 import type { PostItem } from './content';
+import { validAlbumLists } from './photos';
 import {
     compactUtcStamp,
     formatLocalDateTime,
     getAppTz,
     limitStr,
+    postMediaName,
     randomHex,
     sha256Hex,
 } from './security';
@@ -31,14 +33,15 @@ export async function ensureSchema(db: D1Database): Promise<void> {
             updated_at TEXT NOT NULL
         )`),
         db.prepare(`CREATE INDEX IF NOT EXISTS idx_lh_posts_order ON lh_posts (sort_order ASC, id ASC)`),
-        db.prepare(`CREATE TABLE IF NOT EXISTS lh_posts_staging (
-            batch_id TEXT NOT NULL,
-            id TEXT NOT NULL,
-            sort_order INTEGER NOT NULL,
-            payload TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (batch_id, id)
-        )`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_lh_posts_public ON lh_posts (
+            json_extract(payload, '$.published'), coalesce(json_extract(payload, '$.pinned'), 0) DESC,
+            coalesce(json_extract(payload, '$.created_at'), '') DESC, sort_order, id, json_extract(payload, '$.scheduled_at')
+        ) WHERE json_valid(payload)`),
+        // 旧库首次建表时标记尚未编入图片索引的文章，保存或恢复时在同一事务内替换标记。
+        db.prepare(`CREATE TABLE IF NOT EXISTS lh_post_media AS SELECT id AS post_id, '' AS file FROM lh_posts
+            WHERE instr(lower(payload), 'cover_') OR instr(lower(payload), 'pimg_')`),
+        db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_lh_post_file ON lh_post_media (file, post_id)'),
+        db.prepare('CREATE INDEX IF NOT EXISTS idx_lh_post_media_owner ON lh_post_media (post_id)'),
         db.prepare(`CREATE TABLE IF NOT EXISTS lh_history (
             id TEXT PRIMARY KEY,
             kind TEXT NOT NULL,
@@ -51,6 +54,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
         )`),
         db.prepare(`CREATE INDEX IF NOT EXISTS idx_lh_history_kind_unix ON lh_history (kind, created_unix)`),
         db.prepare('CREATE TABLE IF NOT EXISTS lh_history_purge (id TEXT PRIMARY KEY)'),
+        db.prepare('CREATE TABLE IF NOT EXISTS lh_media_purge (key TEXT PRIMARY KEY, version TEXT NOT NULL, due INTEGER NOT NULL)'),
         db.prepare(`CREATE TABLE IF NOT EXISTS lh_backups (
             filename TEXT PRIMARY KEY,
             created_at TEXT NOT NULL,
@@ -86,7 +90,7 @@ function historyObjectKey(id: string): string {
     return `private/history/${id}.json`;
 }
 
-async function purgeHistoryObjects(db: D1Database, media?: R2Bucket): Promise<void> {
+export async function purgeHistoryObjects(db: D1Database, media?: R2Bucket): Promise<void> {
     if (!media) return;
     try {
         const { results } = await db.prepare('SELECT id FROM lh_history_purge LIMIT 50').all<{ id: string }>();
@@ -110,7 +114,7 @@ function encodePostPayload(post: PostItem): string {
 }
 
 async function migrateLegacyPostsIfNeeded(db: D1Database): Promise<PostItem[] | null> {
-    const legacy = await db.prepare('SELECT payload FROM lh_store WHERE kind = ?').bind('posts').first<{ payload: string }>();
+    const legacy = await db.prepare('SELECT payload FROM lh_store WHERE kind = ? AND NOT EXISTS (SELECT 1 FROM lh_posts)').bind('posts').first<{ payload: string }>();
     if (!legacy || typeof legacy.payload !== 'string') return null;
     let parsed: unknown;
     try {
@@ -121,33 +125,38 @@ async function migrateLegacyPostsIfNeeded(db: D1Database): Promise<PostItem[] | 
     if (!Array.isArray(parsed)) return null;
     const list = deduplicatePosts(parsed);
     const now = new Date().toISOString();
-    const { batchId, swapStmts } = await stagePostsForAtomicSwap(db, list, now);
-    try {
-        await db.batch(swapStmts);
-    } catch (error) {
-        if (batchId) {
-            await db.prepare('DELETE FROM lh_posts_staging WHERE batch_id = ?').bind(batchId).run().catch(() => undefined);
-        }
-        throw error;
-    }
-    return list;
+    // 两个请求同时读到旧数据时，后提交者不得清空已经迁移、甚至已被编辑的新表。
+    // 旧记录是事务内的迁移标记。只要标记已被前一请求删除，下面的 INSERT 全部不执行。
+    const results = await db.batch([
+        ...insertPostStatements(db, list, now, undefined, true),
+        ...mediaStatements(db, list, 'migrate'),
+        db.prepare("DELETE FROM lh_store WHERE kind = 'posts'"),
+    ]);
+    return results.at(-1)?.meta.changes ? list : readPosts(db);
 }
 
 export async function readPosts(db: D1Database): Promise<PostItem[]> {
     await ensureSchema(db);
-    const res = await db.prepare('SELECT payload FROM lh_posts ORDER BY sort_order ASC, id ASC').all<{ payload: string }>();
+    const res = await db.prepare(`SELECT p.payload, m.file AS pending FROM lh_posts p
+        LEFT JOIN lh_post_media m ON m.post_id = p.id AND m.file = '' ORDER BY p.sort_order, p.id`)
+        .all<{ payload: string; pending: string | null }>();
     const rows = res.results || [];
     if (rows.length > 0) {
         const out: PostItem[] = [];
+        const pending: PostItem[] = [];
         for (const r of rows) {
             if (typeof r.payload !== 'string') continue;
             try {
                 const parsed = JSON.parse(r.payload) as PostItem;
-                if (parsed && typeof parsed === 'object') out.push(parsed);
+                if (parsed && typeof parsed === 'object') {
+                    out.push(parsed);
+                    if (r.pending === '') pending.push(parsed);
+                }
             } catch {
                 // 跳过单行损坏数据
             }
         }
+        await indexLegacyMedia(db, pending);
         return out;
     }
     const migrated = await migrateLegacyPostsIfNeeded(db);
@@ -165,8 +174,49 @@ export async function getPostById(db: D1Database, id: string): Promise<PostItem 
             return null;
         }
     }
-    const posts = await readPosts(db);
-    return posts.find((p) => p && p.id === id) || null;
+    const legacy = await migrateLegacyPostsIfNeeded(db);
+    return legacy?.find((p) => p.id === id) || null;
+}
+
+export async function getPostMediaCandidates(db: D1Database, file: string): Promise<PostItem[]> {
+    await ensureSchema(db);
+    await migrateLegacyPostsIfNeeded(db);
+    const rows = await db.prepare(`SELECT p.payload, m.file FROM lh_post_media AS m JOIN lh_posts AS p ON p.id = m.post_id
+        WHERE m.file IN (?, '') AND (m.file <> '' OR instr(p.payload, ?) > 0) AND json_valid(p.payload)`)
+        .bind(file, file).all<{ payload: string; file: string }>();
+    const candidates = rows.results.map(row => JSON.parse(row.payload) as PostItem);
+    await indexLegacyMedia(db, candidates.filter((_, i) => rows.results[i].file === ''));
+    return candidates;
+}
+
+// 先通过覆盖索引筛选可见 ID。定时发布与详情共用应用时区，不能让数据库按 UTC 猜测。
+export async function readPostPage(db: D1Database, offset: number, limit: number, isVisible: (post: PostItem) => boolean) {
+    await ensureSchema(db);
+    await migrateLegacyPostsIfNeeded(db);
+    const ids: string[] = [];
+    let skipped = 0;
+    let fetched = 0;
+    // 首次仅取本页所需条数。若排除定时文章，最多再补读两次元数据，限制查询次数。
+    for (const take of [offset + limit, Math.max(32, limit), -1]) {
+        const rows = await db.prepare(`SELECT id, json_extract(payload, '$.scheduled_at') AS scheduled_at FROM lh_posts
+            WHERE json_valid(payload) AND json_extract(payload, '$.published') = 1
+            ORDER BY coalesce(json_extract(payload, '$.pinned'), 0) DESC,
+                coalesce(json_extract(payload, '$.created_at'), '') DESC, sort_order, id LIMIT ? OFFSET ?`)
+            .bind(take, fetched).all<{ id: string; scheduled_at?: string }>();
+        for (const row of rows.results) {
+            if (!isVisible({ ...row, published: true, title: '' })) continue;
+            if (skipped++ < offset) continue;
+            ids.push(row.id);
+            if (ids.length >= limit) break;
+        }
+        if (ids.length >= limit || rows.results.length < take) break;
+        fetched += rows.results.length;
+    }
+    if (!ids.length) return [];
+    const rows = await db.prepare(`SELECT p.payload FROM json_each(?) AS page JOIN lh_posts AS p ON p.id = page.value
+        ORDER BY page.key`).bind(JSON.stringify(ids)).all<{ payload: string }>();
+    // 并发修改时再次验证真正返回的记录，避免公开刚转为草稿的内容。
+    return rows.results.map(row => JSON.parse(row.payload) as PostItem).filter(isVisible);
 }
 
 function deduplicatePosts(posts: unknown): PostItem[] {
@@ -183,55 +233,92 @@ function deduplicatePosts(posts: unknown): PostItem[] {
     return unique;
 }
 
-async function runStatementBatches(db: D1Database, stmts: D1PreparedStatement[], batchSize = 50): Promise<void> {
-    for (let i = 0; i < stmts.length; i += batchSize) {
-        await db.batch(stmts.slice(i, i + batchSize));
+// 所有分块属于同一次 D1 batch 事务。按 UTF-8 字节限制每个绑定参数，
+// 不按每 50 篇提交，因此失败可以原样重试，且不会留下跨请求的暂存数据。
+function jsonChunks<T>(items: T[], encode: (item: T) => string): { start: number; json: string }[] {
+    const chunks: { start: number; json: string }[] = [];
+    const encoder = new TextEncoder();
+    let start = 0;
+    let rows: string[] = [];
+    let bytes = 2;
+    items.forEach((item, index) => {
+        const row = encode(item);
+        const size = encoder.encode(row).byteLength + 1;
+        if (rows.length && bytes + size > 1700 * 1024) {
+            chunks.push({ start, json: '[' + rows.join(',') + ']' });
+            start = index;
+            rows = [];
+            bytes = 2;
+        }
+        rows.push(row);
+        bytes += size;
+    });
+    if (rows.length) chunks.push({ start, json: '[' + rows.join(',') + ']' });
+    return chunks;
+}
+
+const LEGACY_POSTS_PRESENT = "EXISTS (SELECT 1 FROM lh_store WHERE kind = 'posts')";
+
+function mediaStatements(db: D1Database, posts: PostItem[], mode: 'write' | 'migrate' | 'index' = 'write'): D1PreparedStatement[] {
+    // 此索引只生成候选集。公开请求仍需验证发布时间和净化后的实际 img/封面引用。
+    const refs: [string, string][] = [];
+    for (const post of posts) {
+        const files = new Set(String(post.content || '').match(/(?:cover|pimg)_[a-f0-9]+\.(?:jpe?g|png|gif|webp)/gi) || []);
+        const cover = postMediaName(String(post.cover || ''));
+        if (cover) files.add(cover);
+        for (const file of files) refs.push([post.id, file]);
+    }
+    const condition = mode === 'migrate' ? LEGACY_POSTS_PRESENT : mode === 'index'
+        ? "EXISTS (SELECT 1 FROM lh_post_media WHERE post_id = json_extract(value, '$[0]') AND file = '')"
+        : 'true';
+    return jsonChunks(refs, pair => JSON.stringify(pair)).map(({ json }) =>
+        db.prepare(`INSERT INTO lh_post_media (post_id, file)
+            SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?) WHERE ${condition}`).bind(json)
+    );
+}
+
+async function indexLegacyMedia(db: D1Database, pending: PostItem[]): Promise<void> {
+    if (!pending.length) return;
+    // 若并发保存已移除待索引标记，旧内容不得覆盖新的图片关系。
+    try {
+        await db.batch([
+            ...mediaStatements(db, pending, 'index'),
+            ...jsonChunks(pending, p => JSON.stringify(p.id)).map(({ json }) =>
+                db.prepare("DELETE FROM lh_post_media WHERE file = '' AND post_id IN (SELECT value FROM json_each(?))").bind(json)
+            ),
+        ]);
+    } catch {
+        // 老库回填不是正常读取的前置条件，事务失败保留标记供下一次访问重试。
+        console.error('[LiquidHome Worker] Legacy media indexing will be retried.');
     }
 }
 
-async function stagePostsForAtomicSwap(
-    db: D1Database,
-    posts: unknown,
-    now: string
-): Promise<{ batchId: string | null; swapStmts: D1PreparedStatement[] }> {
-    const unique = deduplicatePosts(posts);
-    const encodedRows = unique.map((p, idx) => ({
-        id: p.id,
-        sortOrder: idx,
-        payload: encodePostPayload(p),
-    }));
-
-    if (encodedRows.length === 0) {
-        return {
-            batchId: null,
-            swapStmts: [
-                db.prepare('DELETE FROM lh_posts'),
-                db.prepare('DELETE FROM lh_store WHERE kind = ?').bind('posts'),
-            ],
-        };
-    }
-
-    const batchId = randomHex(8);
-    const stageStmts = encodedRows.map((row) =>
-        db.prepare('INSERT INTO lh_posts_staging (batch_id, id, sort_order, payload, updated_at) VALUES (?, ?, ?, ?, ?)')
-            .bind(batchId, row.id, row.sortOrder, row.payload, now)
+function removePostMediaStatements(db: D1Database, posts: PostItem[]): D1PreparedStatement[] {
+    return jsonChunks(posts, p => JSON.stringify(p.id)).map(({ json }) =>
+        db.prepare('DELETE FROM lh_post_media WHERE post_id IN (SELECT value FROM json_each(?))').bind(json)
     );
-    try {
-        await runStatementBatches(db, stageStmts, 50);
-    } catch (error) {
-        await db.prepare('DELETE FROM lh_posts_staging WHERE batch_id = ?').bind(batchId).run().catch(() => undefined);
-        throw error;
-    }
+}
 
-    return {
-        batchId,
-        swapStmts: [
-            db.prepare('DELETE FROM lh_posts'),
-            db.prepare('DELETE FROM lh_store WHERE kind = ?').bind('posts'),
-            db.prepare('INSERT INTO lh_posts (id, sort_order, payload, updated_at) SELECT id, sort_order, payload, updated_at FROM lh_posts_staging WHERE batch_id = ? ORDER BY sort_order ASC').bind(batchId),
-            db.prepare('DELETE FROM lh_posts_staging WHERE batch_id = ?').bind(batchId),
-        ],
-    };
+function insertPostStatements(db: D1Database, posts: PostItem[], now: string, firstOrder?: number, migrating = false): D1PreparedStatement[] {
+    // json_each.key 是分块内的原始下标。增量恢复保留已有记录的顺序，新文章按快照顺序放到最前。
+    const upsert = firstOrder !== undefined ? 'ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at' : '';
+    return jsonChunks(posts, encodePostPayload).map(({ start, json }) =>
+        db.prepare(`INSERT INTO lh_posts (id, sort_order, payload, updated_at)
+            SELECT json_extract(value, '$.id'), ? + key, value, ? FROM json_each(?)
+            WHERE ${migrating ? LEGACY_POSTS_PRESENT : 'true'} ${upsert}`)
+            .bind((firstOrder ?? 0) + start, now, json)
+    );
+}
+
+function replacePostStatements(db: D1Database, posts: unknown, now: string): D1PreparedStatement[] {
+    const unique = deduplicatePosts(posts);
+    return [
+        db.prepare('DELETE FROM lh_posts'),
+        db.prepare('DELETE FROM lh_store WHERE kind = ?').bind('posts'),
+        db.prepare('DELETE FROM lh_post_media'),
+        ...insertPostStatements(db, unique, now),
+        ...mediaStatements(db, unique),
+    ];
 }
 
 export async function readKind<T>(db: D1Database, kind: string, fallback: T): Promise<T> {
@@ -240,10 +327,13 @@ export async function readKind<T>(db: D1Database, kind: string, fallback: T): Pr
         return (await readPosts(db)) as unknown as T;
     }
     const row = await db.prepare('SELECT payload FROM lh_store WHERE kind = ?').bind(kind).first<{ payload: string }>();
-    if (!row || typeof row.payload !== 'string') return fallback;
+    if (!row) return fallback;
     try {
-        return JSON.parse(row.payload) as T;
+        const value = JSON.parse(row.payload);
+        if (kind === 'photos' && !validAlbumLists(value)) throw new Error('照片墙数据格式无效。');
+        return value as T;
     } catch {
+        if (kind === 'photos') throw new Error('照片墙数据格式无效。');
         return fallback;
     }
 }
@@ -258,79 +348,39 @@ export async function writeKind(db: D1Database, kind: string, value: unknown): P
     await ensureSchema(db);
     const now = new Date().toISOString();
     if (kind === 'posts') {
-        const { batchId, swapStmts } = await stagePostsForAtomicSwap(db, value, now);
-        try {
-            await db.batch(swapStmts);
-        } catch (error) {
-            if (batchId) {
-                await db.prepare('DELETE FROM lh_posts_staging WHERE batch_id = ?').bind(batchId).run().catch(() => undefined);
-            }
-            throw error;
-        }
+        await db.batch(replacePostStatements(db, value, now));
         return;
     }
     await storeUpsert(db, kind, value, now).run();
 }
 
+function storeStatements(db: D1Database, entries: ReadonlyArray<readonly [string, unknown]>, now: string): D1PreparedStatement[] {
+    return entries.flatMap(([kind, value]) => kind === 'posts'
+        ? replacePostStatements(db, value, now)
+        : [storeUpsert(db, kind, value, now)]);
+}
+
 export async function writeKindsAtomic(db: D1Database, entries: ReadonlyArray<readonly [string, unknown]>): Promise<void> {
     await ensureSchema(db);
     if (!entries.length) return;
-    const now = new Date().toISOString();
-    const atomicStmts: D1PreparedStatement[] = [];
-    const stageBatchIds: string[] = [];
-    try {
-        for (const [kind, value] of entries) {
-            if (kind === 'posts') {
-                const { batchId, swapStmts } = await stagePostsForAtomicSwap(db, value, now);
-                if (batchId) stageBatchIds.push(batchId);
-                atomicStmts.push(...swapStmts);
-            } else {
-                atomicStmts.push(storeUpsert(db, kind, value, now));
-            }
-        }
-        if (atomicStmts.length) {
-            await db.batch(atomicStmts);
-        }
-    } catch (error) {
-        for (const batchId of stageBatchIds) {
-            await db.prepare('DELETE FROM lh_posts_staging WHERE batch_id = ?').bind(batchId).run().catch(() => undefined);
-        }
-        throw error;
-    }
+    await db.batch(storeStatements(db, entries, new Date().toISOString()));
 }
 
 export async function initializeStore(env: Env, entries: ReadonlyArray<readonly [string, unknown]>): Promise<boolean> {
     await ensureSchema(env.DB);
     const now = new Date().toISOString();
     const marker = JSON.stringify({ installed_at: now, runtime: 'cloudflare' });
-    const atomicStmts: D1PreparedStatement[] = [
-        env.DB.prepare('INSERT INTO lh_store (kind, payload, updated_at) VALUES (?, ?, ?)').bind('_installed', marker, now),
-    ];
-    const stageBatchIds: string[] = [];
     try {
-        for (const [kind, value] of entries) {
-            if (kind === 'posts') {
-                const { batchId, swapStmts } = await stagePostsForAtomicSwap(env.DB, value, now);
-                if (batchId) stageBatchIds.push(batchId);
-                atomicStmts.push(...swapStmts);
-            } else {
-                atomicStmts.push(storeUpsert(env.DB, kind, value, now));
-            }
-        }
         // 主键唯一约束保证只有一个并发安装器提交；D1 冲突或任意失败时整批自动回滚。
-        await env.DB.batch(atomicStmts);
+        await env.DB.batch([
+            env.DB.prepare('INSERT INTO lh_store (kind, payload, updated_at) VALUES (?, ?, ?)').bind('_installed', marker, now),
+            ...storeStatements(env.DB, entries, now),
+        ]);
         return true;
     } catch (error) {
-        for (const batchId of stageBatchIds) {
-            await dbCleanupStaging(env.DB, batchId);
-        }
         if (await isInstalled(env)) return false;
         throw error;
     }
-}
-
-async function dbCleanupStaging(db: D1Database, batchId: string): Promise<void> {
-    await db.prepare('DELETE FROM lh_posts_staging WHERE batch_id = ?').bind(batchId).run().catch(() => undefined);
 }
 
 export interface PostsDeltaSnapshot {
@@ -360,7 +410,7 @@ async function insertPostsSnapshotSafe(
     const enc = new TextEncoder();
     const fullBytes = enc.encode(JSON.stringify(prevPosts)).byteLength;
     if (fullBytes <= MAX_HISTORY_BYTES) {
-        await insertSnapshot(env, 'posts', prevPosts, label);
+        await insertSnapshot(env, 'posts', prevPosts, label, action === 'restore_backup');
         return;
     }
     if (!affectedPosts.length) {
@@ -401,7 +451,7 @@ async function insertPostsSnapshotSafe(
             ? `${label}（增量分块 ${i + 1}/${chunks.length}）`
             : `${label}（增量）`;
         try {
-            await insertSnapshot(env, 'posts', delta, chunkLabel);
+            await insertSnapshot(env, 'posts', delta, chunkLabel, action === 'restore_backup');
         } catch (error) {
             if (throwOnError) {
                 throw error;
@@ -421,7 +471,7 @@ export async function snapshotKindBeforeRestore(
         await insertPostsSnapshotSafe(env, current as PostItem[], current as PostItem[], 'restore_backup', label, true);
         return;
     }
-    await insertSnapshot(env, kind, current, label);
+    await insertSnapshot(env, kind, current, label, true);
 }
 
 export async function upsertPost(env: Env, post: PostItem, snapshotLabel = '保存文章前'): Promise<PostItem> {
@@ -434,16 +484,14 @@ export async function upsertPost(env: Env, post: PostItem, snapshotLabel = '保�
         await insertPostsSnapshotSafe(env, prevPosts, changed, 'upsert', snapshotLabel);
     }
     const now = new Date().toISOString();
-    if (existing) {
-        await env.DB.prepare('UPDATE lh_posts SET payload = ?, updated_at = ? WHERE id = ?')
-            .bind(encoded, now, post.id).run();
-    } else {
-        const minRow = await env.DB.prepare('SELECT MIN(sort_order) AS min_order FROM lh_posts')
-            .first<{ min_order: number | null }>();
-        const nextOrder = typeof minRow?.min_order === 'number' ? minRow.min_order - 1 : 0;
-        await env.DB.prepare('INSERT INTO lh_posts (id, sort_order, payload, updated_at) VALUES (?, ?, ?, ?)')
-            .bind(post.id, nextOrder, encoded, now).run();
-    }
+    await env.DB.batch([
+        env.DB.prepare(`INSERT INTO lh_posts (id, sort_order, payload, updated_at)
+            VALUES (?, (SELECT coalesce(min(sort_order) - 1, 0) FROM lh_posts), ?, ?)
+            ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`)
+            .bind(post.id, encoded, now),
+        ...removePostMediaStatements(env.DB, [post]),
+        ...mediaStatements(env.DB, [post]),
+    ]);
     return post;
 }
 
@@ -453,7 +501,10 @@ export async function deletePostById(env: Env, id: string, snapshotLabel = '删�
     const target = prevPosts.find((p) => p && p.id === id);
     if (!target) return false;
     await insertPostsSnapshotSafe(env, prevPosts, [target], 'delete', snapshotLabel);
-    await env.DB.prepare('DELETE FROM lh_posts WHERE id = ?').bind(id).run();
+    await env.DB.batch([
+        env.DB.prepare('DELETE FROM lh_posts WHERE id = ?').bind(id),
+        ...removePostMediaStatements(env.DB, [target]),
+    ]);
     return true;
 }
 
@@ -481,11 +532,11 @@ export async function batchUpdatePostsStatus(
     if (!targets.length) return;
     await insertPostsSnapshotSafe(env, prevPosts, targets, 'batch_status', snapshotLabel);
     const now = new Date().toISOString();
-    const stmts = targets.map((p) =>
-        env.DB.prepare('UPDATE lh_posts SET payload = ?, updated_at = ? WHERE id = ?')
-            .bind(encodePostPayload({ ...p, published }), now, p.id)
-    );
-    await runStatementBatches(env.DB, stmts, 50);
+    for (const post of targets) encodePostPayload({ ...post, published });
+    await env.DB.batch(jsonChunks(targets, (p) => JSON.stringify(p.id)).map(({ json }) =>
+        env.DB.prepare(`UPDATE lh_posts SET payload = json_set(payload, '$.published', json(?)), updated_at = ?
+            WHERE id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(published), now, json)
+    ));
 }
 
 export async function batchDeletePosts(env: Env, ids: Set<string>, snapshotLabel = '批量删除文章前'): Promise<void> {
@@ -495,8 +546,10 @@ export async function batchDeletePosts(env: Env, ids: Set<string>, snapshotLabel
     const targets = prevPosts.filter((p) => p && ids.has(p.id));
     if (!targets.length) return;
     await insertPostsSnapshotSafe(env, prevPosts, targets, 'batch_delete', snapshotLabel);
-    const stmts = targets.map((p) => env.DB.prepare('DELETE FROM lh_posts WHERE id = ?').bind(p.id));
-    await runStatementBatches(env.DB, stmts, 50);
+    const deletes = jsonChunks(targets, (p) => JSON.stringify(p.id)).map(({ json }) =>
+        env.DB.prepare('DELETE FROM lh_posts WHERE id IN (SELECT value FROM json_each(?))').bind(json)
+    );
+    await env.DB.batch([...deletes, ...removePostMediaStatements(env.DB, targets)]);
 }
 
 export async function replaceAllPosts(env: Env, posts: PostItem[], snapshotLabel = '恢复历史版本前'): Promise<void> {
@@ -522,17 +575,12 @@ export async function mergeRestoredPosts(env: Env, deltaPosts: PostItem[], snaps
     }
     const now = new Date().toISOString();
     const minRow = await env.DB.prepare('SELECT MIN(sort_order) AS min_order FROM lh_posts').first<{ min_order: number | null }>();
-    let nextOrder = typeof minRow?.min_order === 'number' ? minRow.min_order - 1 : 0;
-    const stmts: D1PreparedStatement[] = [];
-    for (const p of unique) {
-        const encoded = encodePostPayload(p);
-        if (prevMap.has(p.id)) {
-            stmts.push(env.DB.prepare('UPDATE lh_posts SET payload = ?, updated_at = ? WHERE id = ?').bind(encoded, now, p.id));
-        } else {
-            stmts.push(env.DB.prepare('INSERT INTO lh_posts (id, sort_order, payload, updated_at) VALUES (?, ?, ?, ?)').bind(p.id, nextOrder--, encoded, now));
-        }
-    }
-    await runStatementBatches(env.DB, stmts, 50);
+    const firstOrder = (minRow?.min_order ?? 0) - unique.length;
+    await env.DB.batch([
+        ...insertPostStatements(env.DB, unique, now, firstOrder),
+        ...removePostMediaStatements(env.DB, unique),
+        ...mediaStatements(env.DB, unique),
+    ]);
 }
 
 interface PreparedSnapshot {
@@ -591,7 +639,7 @@ async function prepareSnapshot(
     return { id, insert, purgeMark, prune, r2Key };
 }
 
-export async function insertSnapshot(env: Env, kind: string, payload: unknown, label: string): Promise<string> {
+export async function insertSnapshot(env: Env, kind: string, payload: unknown, label: string, deferPurge = false): Promise<string> {
     if (!(ALLOWED_SNAPSHOT_KINDS as readonly string[]).includes(kind)) {
         throw new Error('不支持为该栏目创建历史快照。');
     }
@@ -606,7 +654,7 @@ export async function insertSnapshot(env: Env, kind: string, payload: unknown, l
         }
         throw error;
     }
-    await purgeHistoryObjects(env.DB, env.MEDIA);
+    if (!deferPurge) await purgeHistoryObjects(env.DB, env.MEDIA);
     return id;
 }
 
@@ -627,7 +675,9 @@ export async function updateKind<T>(
         if (row) {
             try {
                 prev = JSON.parse(row.payload) as T;
+                if (kind === 'photos' && !validAlbumLists(prev)) throw new Error('照片墙数据格式无效。');
             } catch {
+                if (kind === 'photos') throw new Error('照片墙数据格式无效。');
                 prev = fallback;
             }
         }
@@ -871,86 +921,125 @@ export async function getHistoryEntry(env: Env, id: string): Promise<{
     };
 }
 
-export async function createCheckpoint(env: Env, label = '手动保存检查点'): Promise<string[]> {
+export async function createCheckpoint(env: Env, label = '手动保存检查点') {
     const kinds: SnapshotKind[] = ['posts', 'photos', 'content', 'carousel', 'favorability'];
     const created: string[] = [];
+    const unchanged: SnapshotKind[] = [];
+    const skipped: SnapshotKind[] = [];
     for (const k of kinds) {
         if (!ALLOWED_SNAPSHOT_KINDS.includes(k)) continue;
         const current = await readKind<unknown>(env.DB, k, k === 'content' || k === 'carousel' ? {} : []);
         const encoded = JSON.stringify(current);
-        if (new TextEncoder().encode(encoded).byteLength > MAX_HISTORY_BYTES) continue;
+        if (new TextEncoder().encode(encoded).byteLength > MAX_HISTORY_BYTES) {
+            skipped.push(k);
+            continue;
+        }
         const checksum = await sha256Hex(encoded);
         const latest = await env.DB
             .prepare('SELECT checksum FROM lh_history WHERE kind = ? ORDER BY created_unix DESC LIMIT 1')
             .bind(k)
             .first<{ checksum: string }>();
-        if (latest && latest.checksum === checksum) continue;
+        if (latest && latest.checksum === checksum) {
+            unchanged.push(k);
+            continue;
+        }
         const id = await insertSnapshot(env, k, current, label);
         created.push(id);
     }
-    return created;
+    return { created, unchanged, skipped };
 }
 
 const MAX_BACKUP_BYTES = 20 * 1024 * 1024;
 const BACKUP_FILENAME = /^backup_\d{8}_\d{6}_[a-f0-9]{8}\.json$/;
+
+const CONTENT_MEDIA_KEY = /^uploads\/(?:avatars\/avatar|backgrounds\/bg)_[a-f0-9]{16}\.(?:jpe?g|png|webp|gif)$/;
+const MEDIA_GRACE_MS = 24 * 60 * 60 * 1000;
+
+type ContentMediaJob = { key: string; version: string; due: number };
+type ContentVersion = { id: string; checksum: string; payload: string };
+
+async function contentMediaSources(db: D1Database) {
+    // 在同一事务中读取当前配置和所有存活的快照；不按页数或总数截断。
+    const [current, history] = await db.batch<ContentVersion>([
+        db.prepare("SELECT payload FROM lh_store WHERE kind = 'content'"),
+        db.prepare("SELECT id, checksum, payload FROM lh_history WHERE kind = 'content' ORDER BY id"),
+    ]);
+    if (!current.results[0]?.payload || !history.results) throw new Error('无法读取当前配置或历史快照。');
+    return { current: current.results[0].payload, history: history.results };
+}
+
+async function purgeContentMedia(env: Env, jobs: ContentMediaJob[], now: number): Promise<void> {
+    const sources = await contentMediaSources(env.DB);
+    const keep = new Set<string>();
+    function collect(raw: string) {
+        const data = JSON.parse(raw);
+        if (!data || typeof data !== 'object' || Array.isArray(data) || !Object.keys(data).length) {
+            throw new Error('配置格式无效。');
+        }
+        const json = JSON.stringify(data);
+        for (const { key } of jobs) {
+            if (json.includes(key)) keep.add(key);
+        }
+    }
+    collect(sources.current);
+    for (const row of sources.history) {
+        if (!SNAPSHOT_ID_RE.test(row.id)) return;
+        let raw = row.payload;
+        if (!raw) {
+            const object = await env.MEDIA.get(historyObjectKey(row.id));
+            if (!object || object.size > MAX_HISTORY_BYTES) return;
+            raw = await object.text();
+        }
+        if (!raw || await sha256Hex(raw) !== row.checksum) return;
+        collect(raw);
+    }
+
+    const done: D1PreparedStatement[] = [];
+    const remove: string[] = [];
+    for (const { key, version, due } of jobs) {
+        if (!CONTENT_MEDIA_KEY.test(key) || !version) continue;
+        if (keep.has(key)) {
+            done.push(env.DB.prepare('UPDATE lh_media_purge SET due = ? WHERE key = ? AND version = ? AND due = ?')
+                .bind(now + MEDIA_GRACE_MS, key, version, due));
+            continue;
+        }
+        // 上传路径随机生成，写入时禁止覆盖。即使同名对象被外部替换，也要放弃旧任务。
+        if ((await env.MEDIA.head(key))?.version === version) remove.push(key);
+        done.push(env.DB.prepare('DELETE FROM lh_media_purge WHERE key = ? AND version = ? AND due = ?')
+            .bind(key, version, due));
+    }
+    if (remove.length) {
+        // 读取 R2 期间若发生并发写入或快照轮替，整批延期。
+        const latest = await contentMediaSources(env.DB);
+        if (latest.current !== sources.current || latest.history.length !== sources.history.length
+            || latest.history.some((row, i) => row.id !== sources.history[i].id || row.checksum !== sources.history[i].checksum)) return;
+        await env.MEDIA.delete(remove);
+    }
+    if (done.length) await env.DB.batch(done);
+}
 
 export async function cleanupOrphanedContentMedia(
     env: Env,
     prefix: 'uploads/avatars/' | 'uploads/backgrounds/',
     candidateKey = ''
 ): Promise<void> {
-    await ensureSchema(env.DB);
-    const field = prefix === 'uploads/avatars/' ? 'avatar' : 'bg_image';
-    const keep = new Set<string>();
-
-    const current = await readKind<Record<string, unknown>>(env.DB, 'content', {});
-    const curVal = typeof current?.[field] === 'string' ? current[field].trim() : '';
-    if (curVal.startsWith(prefix)) {
-        keep.add(curVal);
-    }
-
-    const histRows = await env.DB
-        .prepare("SELECT id FROM lh_history WHERE kind = 'content' ORDER BY created_unix DESC LIMIT 50")
-        .all<{ id: string }>();
-    for (const row of histRows.results || []) {
-        try {
-            const snap = await getHistoryEntry(env, row.id);
-            const snapData = snap && snap.data && typeof snap.data === 'object' && !Array.isArray(snap.data)
-                ? (snap.data as Record<string, unknown>)
-                : null;
-            const ref = typeof snapData?.[field] === 'string' ? snapData[field].trim() : '';
-            if (ref.startsWith(prefix)) {
-                keep.add(ref);
-            }
-        } catch {
-            if (candidateKey && candidateKey.startsWith(prefix)) {
-                keep.add(candidateKey);
+    try {
+        await ensureSchema(env.DB);
+        const now = Date.now();
+        // 仅排队处理被替换的旧对象，不能将尚未写入配置的新上传当作孤儿。
+        if (candidateKey.startsWith(prefix) && CONTENT_MEDIA_KEY.test(candidateKey)) {
+            const object = await env.MEDIA.head(candidateKey);
+            if (object?.version) {
+                await env.DB.prepare('INSERT OR REPLACE INTO lh_media_purge (key, version, due) VALUES (?, ?, ?)')
+                    .bind(candidateKey, object.version, now + MEDIA_GRACE_MS).run();
             }
         }
-    }
-
-    const toDelete = new Set<string>();
-    if (candidateKey && candidateKey.startsWith(prefix) && !keep.has(candidateKey)) {
-        toDelete.add(candidateKey);
-    }
-
-    try {
-        let cursor: string | undefined = undefined;
-        do {
-            const listed = await env.MEDIA.list({ prefix, cursor, limit: 1000 });
-            for (const obj of listed.objects || []) {
-                if (obj?.key && obj.key.startsWith(prefix) && !keep.has(obj.key)) {
-                    toDelete.add(obj.key);
-                }
-            }
-            cursor = listed.truncated ? listed.cursor : undefined;
-        } while (cursor);
+        const { results } = await env.DB.prepare('SELECT key, version, due FROM lh_media_purge WHERE due <= ? ORDER BY due LIMIT 8')
+            .bind(now).all<ContentMediaJob>();
+        if (results.length) await purgeContentMedia(env, results, now);
     } catch {
-        // list 不可用时至少处理传入的 candidateKey
-    }
-
-    if (toDelete.size > 0) {
-        await env.MEDIA.delete([...toDelete]).catch(() => undefined);
+        // 清理失败不能破坏已提交的更新。保留任务，在下次图片操作时重试。
+        console.error('[LiquidHome Worker] Content media cleanup deferred.');
     }
 }
 
@@ -987,6 +1076,8 @@ export async function exportFullBackup(env: Env, note = '后台手动备份'): P
     const checksum = await sha256Hex(JSON.stringify(data));
     const bundle = {
         format: 'liquidhome-backup-v1',
+        source: 'workers',
+        format_version: 1,
         created_at: createdAt,
         note: limitStr(note || '后台手动备份', 100),
         checksum,

@@ -4,26 +4,11 @@ declare(strict_types=1);
 require_once __DIR__ . '/../../app/bootstrap.php';
 require_once LH_APP_DIR . '/media.php';
 
-function lh_pw_clean_photo($photo): ?array
+class PhotoVersionConflict extends RuntimeException {}
+
+function lh_pw_version(array $albums): string
 {
-    if (!is_array($photo)) {
-        return null;
-    }
-    $url = lh_safe_url((string) ($photo['url'] ?? ''), true);
-    if ($url === '') {
-        return null;
-    }
-    $clean = [
-        'url'     => $url,
-        'caption' => lh_limit_str(trim((string) ($photo['caption'] ?? '')), 200),
-    ];
-    foreach (['thumbnail' => 'thumbs', 'preview_url' => 'previews'] as $field => $folder) {
-        $path = trim((string) ($photo[$field] ?? ''));
-        if ($path !== '' && strpos($path, '..') === false && preg_match('~^uploads/photo_wall/' . $folder . '/[a-zA-Z0-9_-]+\.(webp|jpg|png|gif)$~', $path)) {
-            $clean[$field] = $path;
-        }
-    }
-    return $clean;
+    return hash('sha256', lh_encode_json($albums));
 }
 
 function lh_pw_collect_local_paths(array $albums): array
@@ -63,13 +48,12 @@ function lh_pw_collect_local_paths(array $albums): array
 function lh_pw_collect_snapshot_paths(): array
 {
     $paths = [];
-    foreach (lh_versions('photos', null) as $meta) {
-        try {
-            $ver = lh_version((string) ($meta['id'] ?? ''));
-            $paths += lh_pw_collect_local_paths((array) ($ver['data'] ?? []));
-        } catch (Throwable $e) {
-            // 忽略单个损坏快照，确保正常保存不被阻断
+    foreach (lh_versions('photos', null, true) as $meta) {
+        $ver = lh_version((string) ($meta['id'] ?? ''));
+        if ($ver['kind'] !== 'photos' || !is_array($ver['data'] ?? null)) {
+            throw new RuntimeException('照片墙历史引用不完整。');
         }
+        $paths += lh_pw_collect_local_paths($ver['data']);
     }
     return $paths;
 }
@@ -80,7 +64,11 @@ try {
         if (empty(lh_public_content()['module_switches']['photowall']) && !lh_is_logged_in()) {
             lh_json_response(['success' => false, 'message' => '照片墙暂未开启。'], 404);
         }
-        lh_json_response(['success' => true, 'data' => array_values(array_filter(lh_read('photos'), 'is_array'))]);
+        $albums = lh_read('photos');
+        if (!array_is_list($albums)) {
+            throw new RuntimeException('相册格式无效。');
+        }
+        lh_json_response(['success' => true, 'data' => $albums, 'version' => lh_pw_version($albums)]);
     }
     if ($method !== 'POST') {
         lh_json_response(['success' => false, 'message' => 'Method not allowed.'], 405);
@@ -103,96 +91,52 @@ try {
         lh_json_response(['success' => true, 'data' => $processed['photos'], 'warnings' => $processed['warnings']]);
     }
 
-    $body = lh_read_json_body(2 * 1024 * 1024);
+    $body = lh_read_json_body(2 * 1024 * 1024, static function ($raw): void {
+        lh_assert_album_lists($raw->albums ?? null);
+    });
     lh_require_admin_write($body);
 
     if (!isset($body['albums']) || !is_array($body['albums'])) {
         lh_json_response(['success' => false, 'message' => '相册数据格式有误。'], 422);
     }
-    $albums = $body['albums'];
-    if (count($albums) > 5000) {
-        lh_json_response(['success' => false, 'message' => '相册数量最多支持 5000 组。'], 422);
+    $version = $body['version'] ?? '';
+    if (!is_string($version) || $version === '') {
+        throw new PhotoVersionConflict('请先重新读取相册，再提交更改。');
     }
+    $clean = lh_sanitize_albums($body['albums']);
 
-    $clean = [];
-    foreach ($albums as $album) {
-        if (!is_array($album)) {
-            lh_json_response(['success' => false, 'message' => '相册格式无效。'], 422);
+    // 版本比较与写入共用文件锁或数据库事务，拒绝过期页面整批覆盖。
+    lh_update('photos', static function (array $previous) use ($clean, $version): array {
+        if (!hash_equals(lh_pw_version($previous), $version)) {
+            throw new PhotoVersionConflict('相册已在其他窗口更新。草稿仍在本页，请另开窗口读取最新版后合并。');
         }
-        $title = trim((string) ($album['title'] ?? ''));
-        if ($title === '') {
-            lh_json_response(['success' => false, 'message' => '相册标题不能为空。'], 422);
-        }
-        if (!is_array($album['photos'] ?? []) || count($album['photos'] ?? []) > 50000 || !is_array($album['timeline'] ?? []) || count($album['timeline'] ?? []) > 5000) {
-            lh_json_response(['success' => false, 'message' => '照片或时间线数量超出限制。'], 422);
-        }
-
-        $photos = [];
-        foreach ((array) ($album['photos'] ?? []) as $photo) {
-            $cp = lh_pw_clean_photo($photo);
-            if ($cp === null) {
-                lh_json_response(['success' => false, 'message' => '包含无效的照片地址。'], 422);
-            }
-            $photos[] = $cp;
-        }
-
-        $timeline = [];
-        foreach ((array) ($album['timeline'] ?? []) as $node) {
-            if (!is_array($node)) {
-                lh_json_response(['success' => false, 'message' => '时间线节点格式无效。'], 422);
-            }
-            $nodeTitle = trim((string) ($node['title'] ?? ''));
-            if ($nodeTitle === '') {
-                lh_json_response(['success' => false, 'message' => '时间线节点标题不能为空。'], 422);
-            }
-            if (!is_array($node['photos'] ?? []) || count($node['photos'] ?? []) > 50000) {
-                lh_json_response(['success' => false, 'message' => '单个时间线节点照片数量不能超过 50000 张。'], 422);
-            }
-            $nodePhotos = [];
-            foreach ((array) ($node['photos'] ?? []) as $photo) {
-                $cp = lh_pw_clean_photo($photo);
-                if ($cp === null) {
-                    lh_json_response(['success' => false, 'message' => '时间线包含无效的照片地址。'], 422);
-                }
-                $nodePhotos[] = $cp;
-            }
-            $timeline[] = [
-                'id'          => preg_replace('/[^a-zA-Z0-9_-]/', '', (string) ($node['id'] ?? '')) ?: ('node_' . bin2hex(random_bytes(6))),
-                'date'        => lh_limit_str(trim((string) ($node['date'] ?? '')), 30),
-                'title'       => lh_limit_str($nodeTitle, 100),
-                'description' => lh_limit_str(trim((string) ($node['description'] ?? '')), 500),
-                'photos'      => $nodePhotos,
-            ];
-        }
-
-        $clean[] = [
-            'id'          => preg_replace('/[^a-zA-Z0-9_-]/', '', (string) ($album['id'] ?? '')) ?: ('album_' . bin2hex(random_bytes(6))),
-            'title'       => lh_limit_str($title, 100),
-            'description' => lh_limit_str(trim((string) ($album['description'] ?? '')), 300),
-            'date'        => lh_limit_str(trim((string) ($album['date'] ?? '')), 30),
-            'photos'      => $photos,
-            'timeline'    => $timeline,
-        ];
-    }
-
+        return $clean;
+    }, true, '保存照片墙');
     $newPaths = lh_pw_collect_local_paths($clean);
 
-    lh_update('photos', static fn(): array => $clean, true, '保存照片墙');
-
     // 仅清理既不被当前相册引用、也不被任意有效历史快照引用的过期文件（2 小时内的临时未保存文件保留）
-    $keepPaths = $newPaths + lh_pw_collect_snapshot_paths();
+    try {
+        $keepPaths = $newPaths + lh_pw_collect_snapshot_paths();
+        if (lh_read('photos') !== $clean) $keepPaths = null;
+    } catch (Throwable $e) {
+        $keepPaths = null;
+        error_log('[LiquidHome] Photo cleanup skipped.');
+    }
     $cutoff = time() - 7200;
-    foreach (['', '/thumbs', '/previews'] as $sub) {
+    foreach ($keepPaths === null ? [] : ['', '/thumbs', '/previews'] as $sub) {
         foreach (glob(LH_UPLOADS_DIR . '/photo_wall' . $sub . '/photo_*.*') ?: [] as $diskFile) {
             $rel = 'uploads/photo_wall' . $sub . '/' . basename($diskFile);
-            if (!isset($keepPaths[$rel]) && (int) @filemtime($diskFile) < $cutoff) {
+            $modified = @filemtime($diskFile);
+            if (!isset($keepPaths[$rel]) && $modified !== false && $modified < $cutoff) {
                 @unlink($diskFile);
             }
         }
     }
 
     lh_append_log('save_photo_wall', '更新照片墙（共 ' . count($clean) . ' 本相册）');
-    lh_json_response(['success' => true, 'message' => '照片墙已保存。', 'data' => $clean]);
+    lh_json_response(['success' => true, 'message' => '照片墙已保存。', 'data' => $clean, 'version' => lh_pw_version($clean)]);
+} catch (PhotoVersionConflict $e) {
+    lh_json_response(['success' => false, 'message' => $e->getMessage()], 409);
 } catch (InvalidArgumentException $e) {
     lh_json_response(['success' => false, 'message' => $e->getMessage()], 422);
 } catch (Throwable $e) {

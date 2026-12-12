@@ -61,6 +61,8 @@ Cloudflare 免费赠送的 `*.workers.dev` 子域名在中国大陆部分地区�
 
 整站内容 JSON 备份存于绑定的私有 R2（不含媒体文件；上传的图片/媒体独立保存于 R2 存储桶）。请保持 R2 存储桶的公开访问关闭。后台可下载最近 20 份内容 JSON 备份，每份最大 20 MiB。
 
+更换头像或背景图后，原图进入 D1 的 `lh_media_purge` 待清理列表。至少 24 小时后，后续图片或站点设置操作才会检查对象版本、当前配置和全部存活的站点配置快照。仍被引用、版本变化或无法核实引用的对象会保留。历史上未入队的孤立文件也会保留。迁移时请同时备份 R2 和 D1。
+
 ---
 
 ## 五、后台一键在线更新与自动部署（可选）
@@ -68,8 +70,9 @@ Cloudflare 免费赠送的 `*.workers.dev` 子域名在中国大陆部分地区�
 使用 Cloudflare 无服务器部署时，你无需登录服务器手动解压或覆盖文件。你可以直接进入网页后台 **安全与维护 → 在线更新** 检查上游最新版本；如需在后台点击按钮**一键同步上游仓库并触发 Cloudflare 自动重部署**，只需完成下面三步：
 
 1. **确认你拥有自己的 GitHub 仓库副本**：
-   - 使用官方 **Deploy to Cloudflare** 按钮部署时，Cloudflare 会在你的 GitHub 下生成一个**独立克隆仓库**（非 GitHub Fork）；如果是自己在 GitHub 点击 Fork，则是 **Fork 仓库**。两者均支持后台一键更新（Fork 仓库由 GitHub API 直接 `merge-upstream`；独立克隆仓库通过下方第 2 步的 `.github/workflows/deploy-cloudflare.yml` 在 Actions 中自动同步上游最新代码，即使你在本地自定义并提交过 `wrangler.jsonc` 中的 Worker 名称或 D1/R2 绑定，工作流也会自动保留你的 `wrangler.jsonc` 并继续完成部署）。
-   - 如果你的独立克隆仓库是在旧版本时创建的，建议先手动把本仓库最新版 `.github/workflows/deploy-cloudflare.yml` 同步一次到你的仓库，之后即可全自动一键升级。
+   - 在 GitHub 点击 Fork 创建的副本由 GitHub API 执行 `merge-upstream`。使用 **Deploy to Cloudflare** 创建的独立克隆仓库通过 [部署工作流](../.github/workflows/deploy-cloudflare.yml) 同步。旧副本请先同步这份工作流。
+   - 独立仓库同步时会拉取完整历史。如果本地已包含上游，工作流保留本地提交。如果本地落后，工作流快进到上游提交并尝试写回 `main`。Actions 日志会显示待部署的提交编号。
+   - 如果两边各有新提交，且独有改动仅涉及 `wrangler.jsonc`，工作流使用上游代码和本地配置构建，仓库分支保持原样。若还有独立的代码改动、历史不完整或找不到共同祖先，工作流会在部署前停止。请在自己的仓库核对并合并上游改动，检查 Worker 名称和 D1/R2 绑定，再重新运行。
 2. **给 GitHub 仓库配置自动化部署密钥**：
    - 打开你自己的 GitHub 仓库 **Settings → Secrets and variables → Actions → New repository secret**：
      - 添加 `CLOUDFLARE_API_TOKEN`（在 Cloudflare 控制台 → `My Profile → API Tokens` 使用 **Edit Cloudflare Workers** 模板生成）。
@@ -86,6 +89,8 @@ Cloudflare 免费赠送的 `*.workers.dev` 子域名在中国大陆部分地区�
    - 如不配置第 3 步，也可随时在 GitHub 仓库首页点一次 **Sync fork → Update branch**，或使用 **Deploy to Cloudflare** 关联的 GitHub 自动构建触发更新。
 
 > 💡 **静态资源构建与数据安全说明**：后台触发更新只会更新代码与静态前端资产，**D1 数据库与 R2 存储桶中的文章、图片、配置和管理员账号密码都会完整保留**，无需任何手动迁移操作。
+
+更新中心按每页 15 条查询发布记录，最多读取 10 页。分页中断、超过页数上限或只能读取版本号时，后台会标出结果不完整，请另行核对上游发布记录。每个版本的风险级别依据完整发布说明判断。
 
 ---
 

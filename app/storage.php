@@ -55,6 +55,9 @@ function lh_encode_json(array $value): string
 function lh_read_json_file(string $path, array $default = []): array
 {
     if (!is_file($path)) {
+        if ($path === lh_storage_path('photos') && (file_exists($path) || is_link($path) || is_file(lh_install_lock_path()))) {
+            throw new RuntimeException('无法读取照片墙文件。');
+        }
         return $default;
     }
     $raw = @file_get_contents($path);
@@ -62,6 +65,7 @@ function lh_read_json_file(string $path, array $default = []): array
         throw new RuntimeException('无法读取数据文件：' . basename($path));
     }
     $clean = preg_replace('/^\xEF\xBB\xBF/', '', $raw) ?? $raw;
+    if ($path === lh_storage_path('photos')) return lh_decode_stored_albums($clean);
     if (trim($clean) === '') {
         return $default;
     }
@@ -97,7 +101,7 @@ function lh_atomic_write_raw(string $path, string $raw, int $mode = 0600): void
     lh_ensure_dir(dirname($path), 0750);
     $temp = $path . '.' . bin2hex(random_bytes(8)) . '.tmp';
     try {
-        if (@file_put_contents($temp, $raw, LOCK_EX) === false || !@rename($temp, $path)) {
+        if (@file_put_contents($temp, $raw, LOCK_EX) !== strlen($raw) || !@rename($temp, $path)) {
             throw new RuntimeException('写入数据文件失败，请检查 storage 目录权限。');
         }
         @chmod($path, $mode);
@@ -118,10 +122,15 @@ function lh_snapshot_kinds(): array
     return ['posts', 'photos', 'content', 'wall', 'music', 'carousel', 'favorability', 'messages', 'guest_messages'];
 }
 
+function lh_version_kind(string $id): ?string
+{
+    $pattern = '/^\d{14}_(' . implode('|', lh_snapshot_kinds()) . ')_[a-f0-9]{12}$/D';
+    return preg_match($pattern, $id, $match) === 1 ? $match[1] : null;
+}
+
 function lh_is_valid_version_id(string $id): bool
 {
-    $pattern = '/^\d{14}_(' . implode('|', lh_snapshot_kinds()) . ')_[a-f0-9]{12}$/';
-    return preg_match($pattern, $id) === 1;
+    return lh_version_kind($id) !== null;
 }
 
 function lh_update(string $kind, callable $mutator, bool $snapshot = false, string $snapshotLabel = '内容修改前'): array
@@ -131,7 +140,12 @@ function lh_update(string $kind, callable $mutator, bool $snapshot = false, stri
         return lh_db_update_kind($kind, $mutator, $snapshot, $snapshotLabel);
     }
 
-    $path = lh_storage_path($kind);
+    return lh_update_local_file(lh_storage_path($kind), $kind, $mutator, $snapshot, $snapshotLabel);
+}
+
+/** 安装限流和待清理列表始终使用私有本地文件，不依赖站点数据库。 */
+function lh_update_local_file(string $path, string $kind, callable $mutator, bool $snapshot = false, string $snapshotLabel = '内容修改前'): array
+{
     lh_ensure_dir(LH_STORAGE_DIR, 0750);
     $lockDir = LH_STORAGE_DIR . '/.locks';
     lh_ensure_dir($lockDir, 0750);
@@ -146,7 +160,7 @@ function lh_update(string $kind, callable $mutator, bool $snapshot = false, stri
     }
 
     try {
-        $previous = lh_read($kind);
+        $previous = lh_read_json_file($path);
         $next = $mutator($previous);
         if (!is_array($next)) {
             throw new RuntimeException('数据更新器返回了无效格式。');
@@ -163,6 +177,8 @@ function lh_update(string $kind, callable $mutator, bool $snapshot = false, stri
         @fclose($lock);
     }
 }
+
+final class LhIncompleteRestore extends RuntimeException {}
 
 function lh_file_restore_kinds_atomic(array $staged, string $snapshotLabel = '恢复内容备份前自动快照'): void
 {
@@ -238,16 +254,25 @@ function lh_file_restore_kinds_atomic(array $staged, string $snapshotLabel = '�
                 $written[] = (string) $kind;
             }
         } catch (Throwable $e) {
+            $failed = [];
             foreach (array_reverse($written) as $kind) {
                 $base = $baselines[$kind];
                 try {
                     if ($base['existed'] && is_string($base['raw'])) {
                         lh_atomic_write_raw($base['path'], $base['raw'], 0600);
-                    } elseif (!$base['existed'] && is_file($base['path'])) {
-                        @unlink($base['path']);
+                    } elseif (file_exists($base['path']) && !@unlink($base['path'])) {
+                        throw new RuntimeException('无法移除新建文件。');
                     }
-                } catch (Throwable $ignored) {
+                } catch (Throwable $undoError) {
+                    $failed[] = $kind;
+                    error_log('[LiquidHome restore] ' . $kind . ': ' . $undoError->getMessage());
                 }
+            }
+            if ($failed) {
+                $materials = $createdSnapshots
+                    ? '请保留 history/ 中的快照（' . implode('、', $createdSnapshots) . '），修复磁盘空间或权限后用历史版本恢复。'
+                    : '请修复磁盘空间或权限后，按恢复前的备份核对文件。';
+                throw new LhIncompleteRestore('恢复中断，以下栏目未能撤销：' . implode('、', $failed) . '。' . $materials, 0, $e);
             }
             foreach ($createdSnapshots as $sid) {
                 @unlink(lh_history_dir() . '/' . $sid . '.json');
@@ -326,17 +351,55 @@ function lh_history_dir(): string
     return $dir;
 }
 
+function lh_history_file_ids(?string $kind, bool $strict): array
+{
+    $entries = @scandir(lh_history_dir());
+    if ($entries === false && $strict) {
+        throw new RuntimeException('无法读取历史版本目录。');
+    }
+    $ids = [];
+    foreach ($entries ?: [] as $entry) {
+        if (!str_ends_with($entry, '.json')) continue;
+        $id = basename($entry, '.json');
+        $idKind = lh_version_kind($id);
+        if ($idKind !== null && ($kind === null || $kind === '' || $kind === $idKind)) {
+            $ids[] = $id;
+        }
+    }
+    return $ids;
+}
+
 function lh_prune_history(string $kind): void
 {
-    if (lh_storage_driver() !== 'file') {
+    if (lh_storage_driver() !== 'file' || !in_array($kind, lh_snapshot_kinds(), true)) {
         return;
     }
-    $existing = glob(lh_history_dir() . '/*_' . $kind . '_*.json') ?: [];
-    if (count($existing) > 40) {
-        rsort($existing, SORT_STRING);
-        foreach (array_slice($existing, 40) as $oldFile) {
-            @unlink($oldFile);
+    $ids = lh_history_file_ids($kind, false);
+    if (count($ids) <= 40) return;
+    $dir = lh_history_dir();
+    $times = [];
+    foreach ($ids as $id) {
+        // 快照头先写时间和校验和。裁剪只需头部，避免每次保存都解析 40 份全文。
+        $path = $dir . '/' . $id . '.json';
+        $head = @file_get_contents($path, false, null, 0, 2048);
+        if ($head === false) return;
+        $end = strpos($head, ",\n    \"data\":");
+        $meta = $end === false ? null : json_decode(substr($head, 0, $end) . '}', true);
+        if (!is_array($meta)) {
+            try {
+                $meta = lh_read_json_file($path);
+            } catch (Throwable $e) {
+                return; // 无法确定顺序时保留所有快照
+            }
         }
+        if (($meta['id'] ?? null) !== $id || ($meta['kind'] ?? null) !== $kind) return;
+        $time = $meta['created_unix'] ?? strtotime((string) ($meta['created_at'] ?? ''));
+        if (!is_numeric($time)) return;
+        $times[$id] = (float) $time;
+    }
+    arsort($times, SORT_NUMERIC);
+    foreach (array_slice(array_keys($times), 40) as $id) {
+        @unlink($dir . '/' . $id . '.json');
     }
 }
 
@@ -369,23 +432,21 @@ function lh_snapshot(string $kind, array $data, string $label = '内容修改前
     return $id;
 }
 
-function lh_versions(?string $kind = null, ?int $limit = 100): array
+function lh_versions(?string $kind = null, ?int $limit = 100, bool $strict = false): array
 {
     if (lh_storage_driver() !== 'file') {
         return lh_db_list_versions($kind, $limit);
     }
     $output = [];
-    foreach (glob(lh_history_dir() . '/*.json') ?: [] as $path) {
-        $id = basename($path, '.json');
-        if (!lh_is_valid_version_id($id)) {
-            continue;
-        }
+    $dir = lh_history_dir();
+    foreach (lh_history_file_ids($kind, $strict) as $id) {
+        $path = $dir . '/' . $id . '.json';
         try {
             $v = lh_read_json_file($path);
-            if (!isset($v['kind'], $v['created_at'], $v['checksum'])) {
-                continue;
-            }
-            if ($kind !== null && $kind !== '' && (string) $v['kind'] !== $kind) {
+            if (!isset($v['kind'], $v['created_at'], $v['checksum']) || $v['kind'] !== lh_version_kind($id)) {
+                if ($strict) {
+                    throw new RuntimeException('历史版本信息不完整。');
+                }
                 continue;
             }
             $output[] = [
@@ -398,6 +459,9 @@ function lh_versions(?string $kind = null, ?int $limit = 100): array
                 'created_unix' => (float) ($v['created_unix'] ?? strtotime((string) $v['created_at'])),
             ];
         } catch (Throwable $e) {
+            if ($strict) {
+                throw $e;
+            }
             // 忽略损坏的单个历史文件
         }
     }
@@ -510,7 +574,7 @@ function lh_seed_demo_data(bool $importDemo): void
     if (empty($existingContent)) {
         $exampleContent = LH_EXAMPLE_STORAGE_DIR . '/content.json';
         $payload = ($importDemo && is_file($exampleContent))
-            ? array_replace_recursive(lh_default_content(), lh_read_json_file($exampleContent, lh_default_content()))
+            ? lh_merge_content_defaults(lh_default_content(), lh_read_json_file($exampleContent, lh_default_content()))
             : lh_default_content();
         lh_update('content', static fn(): array => $payload);
     }

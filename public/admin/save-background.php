@@ -4,7 +4,7 @@ declare(strict_types=1);
 /**
  * 前台背景设置与图片上传接口
  * - 禁止将 data:image/ Base64 写入 JSON
- * - 上传到 public/uploads/backgrounds/ 并在更换/切回默认时自动删除旧背景文件
+ * - 上传到 public/uploads/backgrounds/ 并将已替换的旧背景交由延迟清理
  */
 
 require_once __DIR__ . '/../../app/bootstrap.php';
@@ -59,6 +59,7 @@ try {
         return $current;
     }, true, '修改前台背景设置');
 
+    $uploadedRel = ''; // 已提交的图片不能在后续记日志失败时被删除
     lh_cleanup_orphaned_content_media('backgrounds', $oldBg);
     lh_append_log('save_background', $mode === 'image' ? '更新前台背景图' : '切回默认流动背景');
 
@@ -75,12 +76,12 @@ try {
     ]);
 } catch (InvalidArgumentException $e) {
     if ($uploadedRel !== '') {
-        lh_delete_local_upload($uploadedRel, 'backgrounds');
+        lh_cleanup_orphaned_content_media('backgrounds', $uploadedRel);
     }
     lh_json_response(['success' => false, 'message' => $e->getMessage()], 422);
 } catch (Throwable $e) {
     if ($uploadedRel !== '') {
-        lh_delete_local_upload($uploadedRel, 'backgrounds');
+        lh_cleanup_orphaned_content_media('backgrounds', $uploadedRel);
     }
     lh_json_response(['success' => false, 'message' => '背景保存失败，请检查存储与上传目录权限。'], 503);
 }

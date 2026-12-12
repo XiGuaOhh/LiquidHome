@@ -489,6 +489,7 @@ function lh_upload_photo_wall_batch(array $files, ?array $previews = null, ?arra
 
         // 剥离元数据后默认图注留空，避免泄露原文件名
         $photo = [
+            'id'      => $stem,
             'url'     => 'uploads/photo_wall/' . $filename,
             'caption' => '',
         ];

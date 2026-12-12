@@ -194,6 +194,7 @@ try {
             $today = date('Y-m-d');
             $totalPv = 0;
             $uvSet = [];
+            $countOnly = 0;
             $series = [];
             ksort($stats);
             foreach ($stats as $date => $row) {
@@ -203,10 +204,11 @@ try {
                 $pv = (int) ($row['pv'] ?? 0);
                 $uvList = is_array($row['uv'] ?? null) ? $row['uv'] : [];
                 $totalPv += $pv;
+                $countOnly += lh_visit_uv($row) - count($uvList);
                 foreach ($uvList as $hash) {
                     $uvSet[$hash] = true;
                 }
-                $series[] = ['date' => $date, 'pv' => $pv, 'uv' => count($uvList)];
+                $series[] = ['date' => $date, 'pv' => $pv, 'uv' => lh_visit_uv($row)];
             }
 
             $posts = lh_read('posts');
@@ -236,9 +238,9 @@ try {
                 'success' => true,
                 'data'    => [
                     'today_pv'     => (int) ($stats[$today]['pv'] ?? 0),
-                    'today_uv'     => count((array) ($stats[$today]['uv'] ?? [])),
+                    'today_uv'     => lh_visit_uv((array) ($stats[$today] ?? [])),
                     'total_pv'     => $totalPv,
-                    'total_uv'     => count($uvSet),
+                    'total_uv'     => count($uvSet) + $countOnly,
                     'series_14d'   => array_slice($series, -14),
                     'counts'       => [
                         'posts'         => count($posts),
@@ -264,7 +266,7 @@ try {
                 $rows[] = [
                     'date' => $date,
                     'pv'   => (int) ($row['pv'] ?? 0),
-                    'uv'   => count((array) ($row['uv'] ?? [])),
+                    'uv'   => lh_visit_uv($row),
                 ];
             }
             lh_json_response(['success' => true, 'data' => $rows]);
@@ -398,7 +400,7 @@ try {
         case 'save_content': {
             $oldBgToClean = '';
             $updated = lh_update('content', static function (array $current) use ($body, &$oldBgToClean): array {
-                $base = array_replace_recursive(lh_default_content(), $current);
+                $base = lh_merge_content_defaults(lh_default_content(), $current);
                 foreach (['site_name' => 60, 'title_prefix' => 60, 'title' => 100, 'icp_text' => 120] as $k => $lim) {
                     if (isset($body[$k])) {
                         $base[$k] = lh_limit_str(trim((string) $body[$k]), $lim);
@@ -633,7 +635,10 @@ try {
         }
 
         case 'save_post': {
-            $id = preg_replace('/[^a-zA-Z0-9_-]/', '', (string) ($body['id'] ?? '')) ?: '';
+            $id = $body['id'] ?? '';
+            if (!is_string($id) || ($id !== '' && !preg_match('/^[a-zA-Z0-9_-]{1,120}$/D', $id))) {
+                throw new InvalidArgumentException('文章 ID 无效。');
+            }
             $title = lh_limit_str(trim((string) ($body['title'] ?? '')), 150);
             if ($title === '') {
                 lh_json_response(['success' => false, 'message' => '帖子标题不能为空。'], 422);
@@ -644,17 +649,11 @@ try {
             $postType = in_array($rawType, ['article', 'moment', 'note'], true) ? $rawType : 'article';
             $rawFmt = (string) ($body['format'] ?? 'html');
             $format = in_array($rawFmt, ['markdown', 'html'], true) ? $rawFmt : 'html';
-            $contentMd = $format === 'markdown' ? lh_limit_str((string) ($body['content_md'] ?? ''), 200000) : '';
+            $contentMd = $format === 'markdown' ? lh_markdown_source($body['content_md'] ?? '') : '';
             $rawContent = (string) ($body['content'] ?? '');
             $cleanContent = lh_sanitize_html($rawContent);
             $cover = trim((string) ($body['cover'] ?? '')) === '' ? '' : lh_safe_url((string) $body['cover'], true);
-            $tags = [];
-            foreach (array_slice((array) ($body['tags'] ?? []), 0, 12) as $t) {
-                $tag = lh_limit_str(trim((string) $t), 30);
-                if ($tag !== '' && !in_array($tag, $tags, true)) {
-                    $tags[] = $tag;
-                }
-            }
+            $tags = lh_post_tags($body['tags'] ?? []);
             $published = !empty($body['published']);
             $pinned = !empty($body['pinned']);
             $novelMode = !empty($body['novel_mode']);
@@ -695,6 +694,7 @@ try {
                     'created_at'     => $foundIdx >= 0 ? (string) ($posts[$foundIdx]['created_at'] ?? $now) : $now,
                     'updated_at'     => $now,
                 ];
+                lh_check_post_size($record);
                 if ($foundIdx >= 0) {
                     $posts[$foundIdx] = $record;
                 } else {
@@ -931,18 +931,19 @@ try {
                     lh_json_response(['success' => false, 'message' => '上传的备份文件体积无效或超过 100MB 网页上传限制（更大备份请放入 storage/backups/ 直接服务端恢复）。'], 422);
                 }
                 $raw = @file_get_contents((string) $_FILES['backup']['tmp_name']);
-                $bundle = json_decode((string) $raw, true);
-                if (!is_array($bundle)) {
-                    lh_json_response(['success' => false, 'message' => '上传的备份文件不是有效的 JSON。'], 422);
-                }
             } else {
                 $file = basename((string) ($_POST['file'] ?? ''));
                 if (!preg_match('/^backup_\d{8}_\d{6}_[a-f0-9]{8}\.json$/', $file)) {
                     lh_json_response(['success' => false, 'message' => '请选择备份文件或上传备份 JSON（大于 PHP 上传限制的备份可放入 storage/backups/ 后从下方列表直接恢复）。'], 422);
                 }
-                $bundle = lh_read_json_file(lh_backups_dir() . '/' . $file);
+                $raw = @file_get_contents(lh_backups_dir() . '/' . $file);
             }
-            lh_restore_backup_array($bundle);
+            $bundle = json_decode((string) $raw);
+            unset($raw);
+            if (!$bundle instanceof stdClass) {
+                lh_json_response(['success' => false, 'message' => '备份文件不是有效的 JSON。'], 422);
+            }
+            lh_restore_backup_array((array) $bundle);
             lh_append_log('restore_backup', '从整站备份恢复了数据');
             lh_json_response(['success' => true, 'message' => '备份已恢复，恢复前的数据已自动存入历史快照。']);
         }
@@ -1092,6 +1093,9 @@ try {
     }
 } catch (InvalidArgumentException $e) {
     lh_json_response(['success' => false, 'message' => $e->getMessage()], 422);
+} catch (LhIncompleteRestore $e) {
+    error_log('[LiquidHome API] ' . $e->getMessage());
+    lh_json_response(['success' => false, 'message' => $e->getMessage()], 500);
 } catch (Throwable $e) {
     error_log('[LiquidHome API] ' . $e->getMessage());
     lh_json_response(['success' => false, 'message' => '服务器处理请求时出错，请检查存储目录权限。'], 500);

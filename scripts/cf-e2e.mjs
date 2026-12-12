@@ -1,27 +1,34 @@
 import assert from 'node:assert/strict';
+import { checkPublicPosts } from './post-e2e.mjs';
+import { checkBridge } from './bridge-e2e.mjs';
+import { checkEditor } from './editor-e2e.mjs';
+import { checkBackup, exchangeBackup } from './backup-e2e.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
+import { testSandbox, getFreePort } from './test-env.mjs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import net from 'node:net';
+import ts from 'typescript';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const WRANGLER_BIN = path.join(ROOT, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
 
-function getFreePort() {
-    return new Promise((resolve, reject) => {
-        const srv = net.createServer();
-        srv.listen(0, '127.0.0.1', () => {
-            const addr = srv.address();
-            const port = typeof addr === 'object' && addr ? addr.port : 0;
-            srv.close(() => resolve(port));
-        });
-        srv.on('error', reject);
-    });
-}
+const sandbox = testSandbox();
+const local = { cwd: ROOT, env: sandbox.env, windowsHide: true };
+// Build an offline config in the sandbox. Do not import .dev.vars, remote bindings, secrets or build hooks.
+const { config, error } = ts.readConfigFile(path.join(ROOT, 'wrangler.jsonc'), ts.sys.readFile);
+if (error) throw new Error('Cannot read wrangler.jsonc');
+const localConfig = path.join(sandbox.dir, 'wrangler.json');
+fs.writeFileSync(localConfig, JSON.stringify({
+    name: 'lh-local-test', main: 'src/index.ts',
+    compatibility_date: config.compatibility_date, compatibility_flags: config.compatibility_flags,
+    assets: { ...config.assets, directory: 'assets' },
+    d1_databases: [{ binding: 'DB', database_name: 'lh-test' }],
+    r2_buckets: [{ binding: 'MEDIA', bucket_name: 'lh-test' }],
+    vars: { APP_TIMEZONE: 'Asia/Shanghai', APP_SECRET: crypto.randomBytes(32).toString('hex') },
+}));
 
 class CookieClient {
     constructor(baseUrl) {
@@ -112,15 +119,15 @@ const TINY_PNG = Buffer.from(
     'hex'
 );
 
-async function waitForReady(baseUrl, child, getStderr) {
+async function waitForReady(baseUrl, child, getStderr, marker) {
     const deadline = Date.now() + 45000;
     while (Date.now() < deadline) {
         if (child.exitCode !== null) {
             throw new Error(`wrangler dev exited prematurely (${child.exitCode}):\n${getStderr()}`);
         }
         try {
-            const res = await fetch(`${baseUrl}/index.html`);
-            if (res.status === 200) return;
+            const res = await fetch(baseUrl + '/test-ready.txt', { redirect: 'manual' });
+            if (res.status === 200 && await res.text() === marker) return;
         } catch {}
         await new Promise((r) => setTimeout(r, 350));
     }
@@ -128,7 +135,9 @@ async function waitForReady(baseUrl, child, getStderr) {
 }
 
 async function startWorker(installToken) {
-    const tmpPersist = fs.mkdtempSync(path.join(os.tmpdir(), 'lh-cf-e2e-'));
+    const tmpPersist = fs.mkdtempSync(path.join(sandbox.dir, 'lh-cf-e2e-'));
+    const marker = crypto.randomBytes(16).toString('hex');
+    fs.writeFileSync(path.join(sandbox.dir, 'assets', 'test-ready.txt'), marker);
     const port = await getFreePort();
     const baseUrl = `http://127.0.0.1:${port}`;
     let stderrBuf = '';
@@ -137,7 +146,7 @@ async function startWorker(installToken) {
         [
             WRANGLER_BIN,
             'dev',
-            '--local',
+            '--local', '--config', localConfig,
             '--ip',
             '127.0.0.1',
             '--port',
@@ -153,18 +162,22 @@ async function startWorker(installToken) {
             '--log-level',
             'error',
         ],
-        { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
+        { env: sandbox.env, cwd: sandbox.dir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
     );
     wranglerProc.stdout.on('data', (c) => { stderrBuf += c.toString(); });
     wranglerProc.stderr.on('data', (c) => { stderrBuf += c.toString(); });
 
     const stop = async () => {
-        try { wranglerProc.kill(); } catch {}
+        if (wranglerProc.exitCode === null) {
+            if (process.platform === 'win32') {
+                execFileSync('taskkill', ['/PID', String(wranglerProc.pid), '/T', '/F'], { ...local, stdio: 'ignore' });
+            } else wranglerProc.kill();
+        }
         await new Promise((r) => setTimeout(r, 400));
         try { fs.rmSync(tmpPersist, { recursive: true, force: true }); } catch {}
     };
     try {
-        await waitForReady(baseUrl, wranglerProc, () => stderrBuf);
+        await waitForReady(baseUrl, wranglerProc, () => stderrBuf, marker);
         return { baseUrl, stop };
     } catch (error) {
         await stop();
@@ -174,9 +187,12 @@ async function startWorker(installToken) {
 
 async function main() {
     console.log('[cf-e2e] Preparing CF assets & running TypeScript check...');
-    execFileSync(process.execPath, [path.join(ROOT, 'scripts', 'build-cf-assets.mjs')], { cwd: ROOT, stdio: 'inherit' });
-    execFileSync(process.execPath, [path.join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc'), '--noEmit'], { cwd: ROOT, stdio: 'inherit' });
+    execFileSync(process.execPath, [path.join(ROOT, 'scripts', 'build-cf-assets.mjs')], { ...local, stdio: 'inherit' });
+    execFileSync(process.execPath, [path.join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc'), '--noEmit'], { ...local, stdio: 'inherit' });
 
+    // Keep Wrangler's watched tree and caches private even during parallel development.
+    fs.cpSync(path.join(ROOT, 'worker/src'), path.join(sandbox.dir, 'src'), { recursive: true });
+    fs.cpSync(path.join(ROOT, '.cf-assets'), path.join(sandbox.dir, 'assets'), { recursive: true });
     const unconfigured = await startWorker('');
     try {
         const client = new CookieClient(unconfigured.baseUrl);
@@ -269,6 +285,8 @@ async function main() {
         assert.equal(dashRes.status, 200);
         const csrf = /<meta name="csrf-token" content="([a-f0-9]+)"/.exec(dashRes.text())?.[1] || '';
         assert.ok(csrf.length >= 32, 'Dashboard must emit valid CSRF meta tag');
+
+        await exchangeBackup(admin, csrf);
 
         const ovRes = (await admin.request('GET', '/admin/api.php?action=get_overview')).json();
         assert.equal(ovRes.success, true);
@@ -441,6 +459,10 @@ async function main() {
         fdSvg.append('csrf_token', csrf);
         assert.equal((await admin.request('POST', '/admin/api.php?action=upload_avatar', { body: fdSvg })).status, 422);
 
+        await checkEditor(admin, csrf);
+
+        await checkPublicPosts(anon, 'cf_post_1', 'Hello Workers');
+
         // 5. 照片墙上传 + 保存 + 删除后回滚保留 R2 文件 + 轮播
         const fdPw = new FormData();
         fdPw.append('action', 'upload');
@@ -450,12 +472,12 @@ async function main() {
         assert.equal(pwUp.success, true);
         assert.equal(pwUp.data.length, 1);
         await admin.request('POST', '/admin/photo-wall.php', {
-            json: { albums: [{ id: 'alb1', title: 'R2相册', date: '2026-12-08', description: '', photos: pwUp.data, timeline: [] }] },
+            json: { version: (await admin.request('GET', '/admin/photo-wall.php')).json().version, albums: [{ id: 'alb1', title: 'R2相册', date: '2026-12-08', description: '', photos: pwUp.data, timeline: [] }] },
             headers: { 'X-CSRF-Token': csrf },
         });
         assert.equal((await anon.request('GET', '/' + pwUp.data[0].url)).status, 200);
         await admin.request('POST', '/admin/photo-wall.php', {
-            json: { albums: [{ id: 'alb1', title: 'R2相册', date: '2026-12-08', description: '', photos: [], timeline: [] }] },
+            json: { version: (await admin.request('GET', '/admin/photo-wall.php')).json().version, albums: [{ id: 'alb1', title: 'R2相册', date: '2026-12-08', description: '', photos: [], timeline: [] }] },
             headers: { 'X-CSRF-Token': csrf },
         });
         const cfPwHist = (await admin.request('GET', '/admin/content-history.php?action=list')).json().data;
@@ -510,6 +532,8 @@ async function main() {
         assert.equal(favQ.found, true);
         assert.equal(favQ.data.score, 92);
 
+        await checkBackup(admin, csrf, 'workers');
+
         // 7. VRChat Bridge HMAC + 防重放 + 私密房脱敏
         const vrcSecret = 'cf_vrc_secret_1234567890abcdef1234567890abcdef';
         await admin.request('POST', '/admin/api.php?action=save_vrc_secret', {
@@ -540,6 +564,8 @@ async function main() {
         assert.equal(vrcPub.world_label, 'SecretRoom', 'Private world must be masked');
         assert.equal(vrcPub.profile.world_label, 'SecretRoom');
         assert.deepEqual(vrcPub.top_worlds, []);
+
+        await checkBridge(admin, anon, csrf, vrcSecret);
 
         // 8. Resend 邮件配置保存
         await admin.request('POST', '/admin/api.php?action=save_smtp', {
@@ -794,7 +820,7 @@ async function main() {
     }
 }
 
-main().catch((err) => {
+main().finally(sandbox.cleanup).catch((err) => {
     console.error('[cf-e2e] FAILED:', err);
     process.exit(1);
 });

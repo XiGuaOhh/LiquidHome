@@ -43,40 +43,64 @@ jobs:
         if: steps.check_secret.outputs.ready == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_upstream == true && 0 || 1 }}
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_upstream == true && '0' || '1' }}
           persist-credentials: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_upstream == true && github.repository != 'XiGuaOhh/LiquidHome' }}
 
-      - name: Sync standalone clone with upstream main
+      - name: Fetch upstream main
         if: steps.check_secret.outputs.ready == 'true' && github.event_name == 'workflow_dispatch' && inputs.sync_upstream == true && github.repository != 'XiGuaOhh/LiquidHome'
+        run: git fetch --no-tags https://github.com/XiGuaOhh/LiquidHome.git refs/heads/main:refs/remotes/upstream/main
+
+      - name: Select deployment commit
+        id: select_commit
+        if: steps.check_secret.outputs.ready == 'true' && github.event_name == 'workflow_dispatch' && inputs.sync_upstream == true && github.repository != 'XiGuaOhh/LiquidHome'
+        shell: bash
+        run: |
+          set -euo pipefail
+          local_head=$(git rev-parse HEAD)
+          upstream=$(git rev-parse refs/remotes/upstream/main)
+          echo "Local $local_head, upstream $upstream"
+          if [ "$(git rev-parse --is-shallow-repository)" != false ] || ! base=$(git merge-base "$local_head" "$upstream"); then
+            echo "::error::Missing shared history. Reconcile main with upstream before deploying."
+            exit 1
+          fi
+          if [ "$base" = "$upstream" ]; then
+            echo "::notice::Local main already includes upstream. Keeping all local commits."
+          elif [ "$base" = "$local_head" ]; then
+            git merge --ff-only "$upstream"
+            echo "fast_forward=true" >> "$GITHUB_OUTPUT"
+          else
+            # A standalone clone may have its own D1/R2 bindings. Never replace other local changes.
+            paths="$RUNNER_TEMP/liquidhome-local-files"
+            git diff --name-only -z --no-renames "$base" "$local_head" > "$paths"
+            while IFS= read -r -d '' file; do
+              if [ "$file" != wrangler.jsonc ] && ! git --literal-pathspecs diff --quiet "$local_head" "$upstream" -- "$file"; then
+                echo "::error::Divergent code changes. Merge upstream/main into your main manually before deploying."
+                exit 1
+              fi
+            done < "$paths"
+            if [ ! -f wrangler.jsonc ] || [ -L wrangler.jsonc ]; then
+              echo "::error::Expected a regular local wrangler.jsonc. Check your bindings before deploying."
+              exit 1
+            fi
+            git switch --detach "$upstream"
+            git restore --source="$local_head" --worktree -- wrangler.jsonc
+            echo "::notice::Using upstream code with wrangler.jsonc from $local_head. Local main stays unchanged."
+          fi
+
+      - name: Mirror fast-forward to standalone main
+        if: steps.select_commit.outputs.fast_forward == 'true'
         env:
           UPSTREAM_SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
         run: |
-          CUSTOM_WRANGLER="/tmp/lh_custom_wrangler.jsonc"
-          rm -f "$CUSTOM_WRANGLER"
-          if [ -f wrangler.jsonc ]; then
-            cp wrangler.jsonc "$CUSTOM_WRANGLER"
-          fi
-          git remote add upstream https://github.com/XiGuaOhh/LiquidHome.git || git remote set-url upstream https://github.com/XiGuaOhh/LiquidHome.git
-          git fetch upstream main
-          if ! git merge-base --is-ancestor upstream/main HEAD; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            if git merge --ff-only upstream/main; then
-              if [ -n "$UPSTREAM_SYNC_TOKEN" ]; then
-                git push "https://x-access-token:${UPSTREAM_SYNC_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main || echo "::warning::UPSTREAM_SYNC_TOKEN push failed; continuing Cloudflare deploy from fetched upstream commit."
-              else
-                git push origin HEAD:main || echo "::warning::Default GITHUB_TOKEN cannot push workflow file changes back to origin/main; continuing Cloudflare deploy from fetched upstream commit. Set UPSTREAM_SYNC_TOKEN secret to also mirror workflow updates back to your repo."
-              fi
-            else
-              echo "::notice::Standalone repository contains local commits (such as custom wrangler.jsonc settings); deploying upstream/main code while preserving your custom wrangler.jsonc."
-              git checkout --detach upstream/main
-              if [ -f "$CUSTOM_WRANGLER" ]; then
-                cp "$CUSTOM_WRANGLER" wrangler.jsonc
-              fi
-            fi
+          if [ -n "$UPSTREAM_SYNC_TOKEN" ]; then
+            git push "https://x-access-token:${UPSTREAM_SYNC_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main || echo "::warning::UPSTREAM_SYNC_TOKEN push failed; continuing Cloudflare deploy from fetched upstream commit."
           else
-            echo "Standalone clone is already up to date with upstream/main."
+            git push origin HEAD:main || echo "::warning::Cannot mirror upstream to origin/main; continuing deployment. Set UPSTREAM_SYNC_TOKEN to allow workflow updates."
           fi
+
+      - name: Show deployment commit
+        if: steps.check_secret.outputs.ready == 'true'
+        run: echo "::notice::Preparing to deploy $(git rev-parse HEAD)"
 
       - name: Setup Node.js
         if: steps.check_secret.outputs.ready == 'true'

@@ -90,11 +90,20 @@ if (!$isLocalLoopback || trim((string) (getenv('INSTALL_TOKEN') ?: '')) !== '') 
     }
 }
 
+// 此时目标库可能尚未建表，不能调用依赖 lh_secret() 或 lh_store 的站点限流。
+function lh_install_rate_limit(string $action, int $limit, int $window): void
+{
+    $key = hash('sha256', $action . '|' . lh_client_ip());
+    if (!lh_reserve_rate_key($key, $limit, $window, false, true)['allowed']) {
+        lh_json_response(['success' => false, 'message' => '操作过于频繁，请稍后再试。'], 429);
+    }
+}
+
 // 处理 AJAX 数据库连通性测试
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && ($_GET['action'] ?? '') === 'test_db') {
     try {
         lh_origin_check();
-        lh_rate_limit('install_test_db', 15, 60);
+        lh_install_rate_limit('install_test_db', 15, 60);
         $body = lh_read_json_body(16384);
         $token = (string) ($_SERVER['HTTP_X_CSRF_TOKEN'] ?? $body['csrf_token'] ?? '');
         if (!lh_verify_csrf($token)) {
@@ -137,7 +146,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
     $mutex = null;
     try {
         lh_origin_check();
-        lh_rate_limit('install_submit', 10, 300);
+        lh_install_rate_limit('install_submit', 10, 300);
         if (!lh_verify_csrf((string) ($_POST['csrf_token'] ?? ''))) {
             throw new InvalidArgumentException('页面安全令牌无效，请刷新后重试。');
         }
@@ -200,7 +209,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
 
         lh_seed_demo_data($importDemo);
         lh_update('content', static function (array $c) use ($siteName): array {
-            $c = array_replace_recursive(lh_default_content(), $c);
+            $c = lh_merge_content_defaults(lh_default_content(), $c);
             if ($siteName !== '') {
                 $c['site_name'] = $siteName;
                 $c['title'] = $siteName . ' 的主页';
@@ -234,6 +243,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
             throw new RuntimeException('无法写入安装锁文件 storage/install.lock，请检查存储目录权限。');
         }
         @chmod(lh_install_lock_path(), 0600);
+        @unlink(LH_STORAGE_DIR . '/.install_limits.json');
         if (is_file(LH_STORAGE_DIR . '/.install_token')) {
             @unlink(LH_STORAGE_DIR . '/.install_token');
         }

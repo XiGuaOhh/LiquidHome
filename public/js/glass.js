@@ -492,9 +492,10 @@
         setTimeout(function () { dismiss(item); }, 2600);
     }
     function dismiss(item, now) {
-        if (!item || item.dataset.out) return;
-        item.dataset.out = '1';
+        if (!item) return;
         if (now) { item.remove(); return; }
+        if (item.dataset.out || !item.isConnected) return;
+        item.dataset.out = '1';
         item.classList.add('is-out');
         setTimeout(function () { if (item.isConnected) flipChildren(toastBox, function () { item.remove(); }); }, 430);
     }
@@ -529,9 +530,10 @@
     }
     function bindMusic() {
         var audio = mEl('musicAudio');
-        if (!audio || audio.dataset.gBound) return;
-        audio.dataset.gBound = '1';
-        ['play', 'pause', 'ended', 'loadedmetadata', 'durationchange', 'emptied', 'timeupdate', 'seeked'].forEach(function (name) { audio.addEventListener(name, musicNotify); });
+        var shell = mEl('musicPlayer');
+        if (!audio || !shell || shell.dataset.gBound) return;
+        shell.dataset.gBound = '1';
+        ['play', 'pause', 'ended', 'loadedmetadata', 'durationchange', 'emptied', 'timeupdate', 'seeked'].forEach(function (name) { shell.addEventListener(name, musicNotify, true); });
         ['musicTitle', 'musicArtist'].forEach(function (id) { var node = mEl(id); if (node) new MutationObserver(musicNotify).observe(node, { childList: true, characterData: true, subtree: true }); });
         var cover = mEl('musicCover');
         if (cover) { cover.addEventListener('load', musicNotify); cover.addEventListener('error', musicNotify); }
@@ -710,7 +712,7 @@
         });
         bindSeek($('[data-seek]', el));
         var audio = mEl('musicAudio');
-        if (audio) audio.addEventListener('play', function () { pushRecent(nowSong()); });
+        if (audio) mEl('musicPlayer').addEventListener('play', function () { pushRecent(nowSong()); }, true);
         onMusic(paintBar);
         document.addEventListener('gmusicfav', function () { paintBar(music.last || musicInfo()); });
         liquid(el, { radius: 24, scale: 60, frost: 12, extra: 'saturate(1.5)' });
@@ -851,7 +853,7 @@
         document.addEventListener('sitemusiclyrics', loadLyrics);
         document.addEventListener('sitemusicchange', loadLyrics);
         var audio = mEl('musicAudio');
-        if (audio) audio.addEventListener('timeupdate', paintLyric);
+        if (audio) mEl('musicPlayer').addEventListener('timeupdate', paintLyric, true);
         return space;
     }
     function setLib(on) {
@@ -1918,7 +1920,7 @@
         if (!isBlockEnabled('posts')) { card.hidden = true; return; }
         if (homePostsLoaded) return;
         homePostsLoaded = true;
-        getJson('admin/public-content.php?action=posts').then(function (res) {
+        getJson('admin/public-content.php?action=posts&summary=1&limit=4').then(function (res) {
             if (!home.alive) return;
             var posts = res && res.success && Array.isArray(res.data) ? res.data : [];
             if (!posts.length || !isBlockEnabled('posts')) { card.hidden = true; return; }

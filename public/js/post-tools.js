@@ -4,6 +4,7 @@
     var dialog;
     var flushReading = null;
     var standaloneProgressEl = null;
+    var openRequest = 0;
 
     var ICONS = {
         bookmark: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>',
@@ -14,6 +15,7 @@
     };
 
     function close() {
+        ++openRequest;
         if (flushReading) { flushReading(); flushReading = null; }
         if (!dialog) return;
         dialog.classList.remove('is-open');
@@ -376,11 +378,13 @@
         byline.append(avImg, byText);
 
         var saved = window.SiteLibrary.progress(post.id);
+        var savedNovel = post.novel_mode && saved.novel;
+        var finished = saved.ratio >= .98 && (!savedNovel || savedNovel.finished);
         var resumeBtn = document.createElement('button');
         resumeBtn.type = 'button';
         resumeBtn.className = 'post-resume-pill';
-        resumeBtn.textContent = saved.ratio >= .98 ? '已读完 · 回顶部' : '继续上次阅读';
-        resumeBtn.hidden = saved.ratio < .05;
+        resumeBtn.textContent = finished ? '已读完 · 回顶部' : '继续上次阅读';
+        resumeBtn.hidden = saved.ratio < .05 && !(savedNovel && savedNovel.page > 0);
         byline.appendChild(resumeBtn);
         hero.appendChild(byline);
 
@@ -481,6 +485,10 @@
         content.className = 'post-reader-content';
         var sanitizedHtml = window.SiteLibrary.safeHtml(post.content || '<p>暂无正文</p>');
         var pager = null;
+        var pageIndex = 0;
+        var pageStarts = [0];
+        var resumePage = 0;
+        var renderNovelPage;
 
         if (post.novel_mode) {
             var charsLimit = Math.max(300, Math.min(10000, Number(post.chars_per_page) || 1800));
@@ -492,10 +500,11 @@
             var pages = [];
             var currentNodes = [];
             var currentLen = 0;
-            blocks.forEach(function (node) {
+            blocks.forEach(function (node, blockIndex) {
                 var len = (node.textContent || '').trim().length;
                 if (currentNodes.length && currentLen + len > charsLimit) {
                     pages.push(currentNodes);
+                    pageStarts.push(blockIndex);
                     currentNodes = [];
                     currentLen = 0;
                 }
@@ -504,13 +513,12 @@
             });
             if (currentNodes.length) pages.push(currentNodes);
             if (pages.length > 1) {
-                var pageIndex = 0;
                 pager = document.createElement('div'); pager.className = 'post-reader-pager';
                 var prevPage = document.createElement('button'); prevPage.type = 'button'; prevPage.textContent = '← 上一页';
                 var pageInfo = document.createElement('span'); pageInfo.className = 'post-reader-page-info';
                 var nextPage = document.createElement('button'); nextPage.type = 'button'; nextPage.textContent = '下一页 →';
                 pager.append(prevPage, pageInfo, nextPage);
-                function renderNovelPage(idx, doScroll) {
+                renderNovelPage = function (idx, doScroll) {
                     pageIndex = Math.max(0, Math.min(pages.length - 1, idx));
                     content.textContent = '';
                     pages[pageIndex].forEach(function (n) { content.appendChild(n.cloneNode(true)); });
@@ -520,13 +528,22 @@
                     prevPage.disabled = pageIndex <= 0;
                     nextPage.disabled = pageIndex >= pages.length - 1;
                     if (doScroll) {
+                        moved = true;
+                        resumeBtn.hidden = true;
                         if (scrollElement) scrollElement.scrollTop = 0;
-                        else content.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                        else content.scrollIntoView({ behavior: 'instant', block: 'start' });
+                        save();
                     }
-                }
+                };
                 prevPage.addEventListener('click', function () { renderNovelPage(pageIndex - 1, true); });
                 nextPage.addEventListener('click', function () { renderNovelPage(pageIndex + 1, true); });
-                renderNovelPage(0, false);
+                if (savedNovel && !finished) {
+                    // 同样的段落可能在调整每页字数后移动到另一页。
+                    pageStarts.forEach(function (start, i) {
+                        if (start <= savedNovel.block) resumePage = i;
+                    });
+                }
+                renderNovelPage(resumePage, false);
             } else {
                 content.innerHTML = sanitizedHtml;
                 linkifyBareUrls(content);
@@ -594,10 +611,14 @@
             return Math.max(0, Math.min(1, window.scrollY / readable));
         }
 
+        function overallRatio(ratio) {
+            return pager ? (pageIndex + ratio) / pages.length : ratio;
+        }
+
         function syncChrome() {
             var ratio = currentRatio();
             if (progressFill) {
-                progressFill.style.transform = 'scaleX(' + ratio.toFixed(4) + ')';
+                progressFill.style.transform = 'scaleX(' + overallRatio(ratio).toFixed(4) + ')';
                 if (progressFill.parentElement) {
                     progressFill.parentElement.classList.toggle('is-hidden', ratio <= 0.001 && (scrollElement ? (scrollElement.scrollHeight - scrollElement.clientHeight <= 16) : (content.getBoundingClientRect().bottom + window.scrollY - window.innerHeight <= 16)));
                 }
@@ -618,9 +639,15 @@
             if (!parent.isConnected) return;
             clearTimeout(timer);
             var ratio = syncChrome();
-            var pct = Math.round(ratio * 100);
+            var pct = Math.round(overallRatio(ratio) * 100);
             footnote.textContent = pct > 0 ? ('已读 ' + pct + '% · 进度自动保存于此浏览器') : '阅读进度自动保存于此浏览器';
-            if (moved || saved.ratio < .01) window.SiteLibrary.progress(post.id, ratio);
+            if (moved || (!savedNovel && saved.ratio < .01)) {
+                var novel = pager ? {
+                    page: pageIndex, block: pageStarts[pageIndex], ratio: ratio, chars: charsLimit,
+                    finished: pageIndex === pages.length - 1 && ratio >= .98,
+                } : null;
+                window.SiteLibrary.progress(post.id, overallRatio(ratio), novel);
+            }
         }
 
         function onScroll() {
@@ -644,12 +671,17 @@
         }
 
         resumeBtn.addEventListener('click', function () {
-            var ratio = saved.ratio >= .98 ? 0 : saved.ratio;
-            if (scrollElement) {
-                scrollElement.scrollTo({ top: ratio * (scrollElement.scrollHeight - scrollElement.clientHeight), behavior: 'smooth' });
+            if (pager) renderNovelPage(resumePage, false);
+            var ratio = finished ? 0 : (savedNovel ? savedNovel.ratio : saved.ratio);
+            var anchor = savedNovel && !finished && savedNovel.chars !== charsLimit
+                ? content.childNodes[savedNovel.block - pageStarts[pageIndex]] : null;
+            if (anchor && anchor.scrollIntoView) {
+                anchor.scrollIntoView({ behavior: 'instant', block: 'start' });
+            } else if (scrollElement) {
+                scrollElement.scrollTo({ top: ratio * (scrollElement.scrollHeight - scrollElement.clientHeight), behavior: 'instant' });
             } else {
-                var top = content.getBoundingClientRect().top + window.scrollY;
-                window.scrollTo({ top: top + ratio * Math.max(0, content.offsetHeight - window.innerHeight), behavior: 'smooth' });
+                var height = content.getBoundingClientRect().bottom + window.scrollY - window.innerHeight;
+                window.scrollTo({ top: ratio * Math.max(0, height), behavior: 'instant' });
             }
             moved = true;
             resumeBtn.hidden = true;
@@ -660,6 +692,17 @@
     }
 
     function open(post) {
+        var requestId = ++openRequest;
+        if (post && post.id && !Object.prototype.hasOwnProperty.call(post, 'content')) {
+            window.SiteUX.fetchJson('admin/public-content.php?action=post&id=' + encodeURIComponent(post.id)).then(function (result) {
+                if (requestId !== openRequest) return;
+                if (!result.data || typeof result.data.content !== 'string') throw new Error('加载文章失败');
+                open(result.data);
+            }).catch(function () {
+                if (requestId === openRequest) location.href = window.SiteLibrary.postUrl(post.id);
+            });
+            return;
+        }
         if (flushReading) { flushReading(); flushReading = null; }
         if (!dialog) {
             dialog = document.createElement('div');

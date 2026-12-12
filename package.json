@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "test": "node scripts/post-regressions.mjs && node scripts/recovery-regression.mjs && node scripts/editor-ui.mjs && node scripts/music-regression.mjs && node scripts/deploy-sync-test.mjs && node scripts/test-isolation.mjs --workers",
     "cf:prepare": "node scripts/build-cf-assets.mjs",
     "cf:typecheck": "node scripts/build-cf-assets.mjs && tsc --noEmit",
     "cf:dev": "wrangler dev",
@@ -12,6 +13,7 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5",
+    "esbuild": "0.28.2",
     "typescript": "^5.7",
     "wrangler": "^4"
   },

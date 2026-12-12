@@ -199,20 +199,37 @@ async function checkRemoteFallbackWithoutApi(): Promise<Record<string, unknown> 
     }
 }
 
-async function checkRemoteUpstream(token?: string): Promise<Record<string, unknown>> {
+export async function checkRemoteUpstream(token?: string): Promise<Record<string, unknown>> {
     const headers = buildGithubHeaders(token);
-    const listRes = await fetchGithubJson(`${GITHUB_API_BASE}/repos/${UPSTREAM_SLUG}/releases?per_page=15`, { headers });
+    const url = `${GITHUB_API_BASE}/repos/${UPSTREAM_SLUG}/releases?per_page=15`;
+    const listRes = await fetchGithubJson(url + '&page=1', { headers });
 
     if (listRes.ok && Array.isArray(listRes.data)) {
-        const stable = listRes.data
-            .filter((r: any) => r && !r.draft && !r.prerelease && typeof r.tag_name === 'string')
-            .map((r: any) => ({
-                raw: r,
-                tag: String(r.tag_name),
-                version: String(r.tag_name).replace(/^v/i, ''),
-            }))
-            .filter((x) => parseSemver(x.version).valid)
-            .sort((a, b) => compareVersions(b.version, a.version));
+        let partial = true;
+        const versions = new Map<string, { raw: any; tag: string; version: string; level: ReturnType<typeof classifyReleaseLevel> }>();
+        let rows = listRes.data;
+        for (let page = 1; page <= 10; page++) {
+            let reachedCurrent = false;
+            for (const raw of rows) {
+                if (!raw || raw.draft || raw.prerelease || typeof raw.tag_name !== 'string') continue;
+                const tag = raw.tag_name;
+                const version = tag.replace(/^v/i, '');
+                if (!parseSemver(version).valid) continue;
+                if (compareVersions(version, LH_APP_VERSION) === 0) reachedCurrent = true;
+                const level = classifyReleaseLevel(`${raw.name || ''}\n${raw.body || ''}`);
+                versions.set(version, { raw: { ...raw, body: limitStr(raw.body || '', 2500) }, tag, version, level });
+            }
+            if (reachedCurrent || rows.length < 15) {
+                partial = false;
+                break;
+            }
+            if (page === 10) break;
+            const next = await fetchGithubJson(url + '&page=' + (page + 1), { headers }).catch(() => null);
+            if (!next?.ok || !Array.isArray(next.data)) break;
+            rows = next.data;
+        }
+        if (partial && versions.size === 0) throw new Error('无法完整读取上游发布记录，请稍后再试。');
+        const stable = [...versions.values()].sort((a, b) => compareVersions(b.version, a.version));
 
         if (stable.length > 0) {
             const top = stable[0];
@@ -224,7 +241,6 @@ async function checkRemoteUpstream(token?: string): Promise<Record<string, unkno
 
             const pendingReleases = stable
                 .filter((x) => compareVersions(x.version, LH_APP_VERSION) > 0)
-                .slice(0, 10)
                 .map((x) => {
                     const notes = limitStr(x.raw.body || '', 1200);
                     return {
@@ -233,15 +249,14 @@ async function checkRemoteUpstream(token?: string): Promise<Record<string, unkno
                         name: String(x.raw.name || x.tag),
                         published_at: String(x.raw.published_at || ''),
                         html_url: String(x.raw.html_url || `https://github.com/${UPSTREAM_SLUG}/releases/tag/${encodeURIComponent(x.tag)}`),
-                        level: classifyReleaseLevel(`${x.raw.name || ''}\n${notes}`),
+                        level: x.level,
                         notes,
                     };
                 });
 
             const hasUpdate = compareVersions(latestVersion, LH_APP_VERSION) > 0;
             const latestNotes = limitStr(rel.body || '', 2500);
-            const latestLevel = classifyReleaseLevel(`${rel.name || ''}\n${latestNotes}`);
-            let updateLevel: 'security' | 'important' | 'normal' = latestLevel;
+            let updateLevel = top.level;
             if (pendingReleases.length > 0) {
                 if (pendingReleases.some((p) => p.level === 'security')) updateLevel = 'security';
                 else if (pendingReleases.some((p) => p.level === 'important')) updateLevel = 'important';
@@ -263,7 +278,9 @@ async function checkRemoteUpstream(token?: string): Promise<Record<string, unkno
                 has_checksum: Boolean(shaAsset),
                 has_update: hasUpdate,
                 update_level: updateLevel,
-                advisory: buildUpdateAdvisory(updateLevel, hasUpdate, pendingReleases.length || (hasUpdate ? 1 : 0)),
+                partial,
+                advisory: (partial ? '仅获取部分发布记录，可能遗漏重要更新，请核对上游发布页。' : '')
+                    + buildUpdateAdvisory(updateLevel, hasUpdate, partial ? 0 : pendingReleases.length),
                 backup_recommended: hasUpdate,
                 skipped_count: pendingReleases.length,
                 compare_url: hasUpdate
@@ -307,7 +324,7 @@ async function checkRemoteUpstream(token?: string): Promise<Record<string, unkno
     if (listRes.status === 403 || listRes.status === 429) {
         const fallback = await checkRemoteFallbackWithoutApi();
         if (fallback) {
-            return fallback;
+            return { ...fallback, partial: true, advisory: '仅获取版本号，更新内容与影响范围请核对上游发布页。' };
         }
         throw new Error('GitHub API 请求达到限额，请稍后再试或配置 GITHUB_UPDATE_TOKEN。');
     }
@@ -537,7 +554,7 @@ export async function handleUpdater(req: Request, env: Env): Promise<Response> {
             } else {
                 // Deploy to Cloudflare 按钮生成的独立仓库副本（非 GitHub Fork），通过工作流输入参数在 Runner 内同步上游并保留自定义 wrangler.jsonc
                 mergeStatus = 'standalone_sync_requested';
-                mergeMessage = '检测到独立仓库副本，已请求部署工作流自动拉取上游最新代码并部署（自动保留本地自定义 wrangler.jsonc）。';
+                mergeMessage = '已请求同步独立仓库。工作流会保留自定义 wrangler.jsonc，若另有分叉代码则暂停部署，请在 Actions 查看结果。';
                 dispatchPayload = { ref: 'main', inputs: { sync_upstream: true }, return_run_details: true };
             }
         }
@@ -598,13 +615,11 @@ export async function handleUpdater(req: Request, env: Env): Promise<Response> {
             ? dispRes.data.html_url
             : (workflowRunId ? `https://github.com/${repoInfo.slug}/actions/runs/${workflowRunId}` : `https://github.com/${repoInfo.slug}/actions`);
 
-        const successMsg = mergeStatus === 'standalone_redeploy_only'
+        const successMsg = mergeStatus.startsWith('standalone_')
             ? mergeMessage
-            : (mergeStatus === 'standalone_sync_requested'
-                ? '已触发独立仓库副本的上游同步与 Cloudflare 自动部署工作流，通常 1–2 分钟内完成生效。'
-                : '已触发 GitHub 同步与 Cloudflare 自动构建部署，通常 1–2 分钟内完成生效。');
+            : '已触发 GitHub 同步与 Cloudflare 自动构建部署，通常 1–2 分钟内完成生效。';
 
-        await logOperation(env, ip, auth.session.username, 'cf_update', `已同步 ${repoInfo.slug} (${mergeStatus}) 并触发工作流 ${deployWorkflow}${workflowRunId ? ` (#${workflowRunId})` : ''}`, 'ok');
+        await logOperation(env, ip, auth.session.username, 'cf_update', `已触发 ${repoInfo.slug} (${mergeStatus}) 工作流 ${deployWorkflow}${workflowRunId ? ` (#${workflowRunId})` : ''}`, 'ok');
         return jsonResponse({
             success: true,
             message: successMsg,

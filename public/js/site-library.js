@@ -89,11 +89,12 @@
         document.dispatchEvent(new CustomEvent('sitebookmarkchange', { detail: { id: String(id), enabled: enabled } }));
         return enabled;
     }
-    function progress(id, value) {
+    function progress(id, value, novel) {
         var values = read('sitePostProgress', {});
         if (!values || typeof values !== 'object' || Array.isArray(values)) values = {};
         if (typeof value === 'number') {
             values[String(id)] = { ratio: Math.max(0, Math.min(1, value)), updatedAt: Date.now() };
+            if (novel) values[String(id)].novel = novel;
             var keys = Object.keys(values).sort(function (a, b) { return values[b].updatedAt - values[a].updatedAt; });
             keys.slice(200).forEach(function (key) { delete values[key]; });
             write('sitePostProgress', values);

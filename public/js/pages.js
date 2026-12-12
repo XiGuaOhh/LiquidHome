@@ -320,7 +320,11 @@
             if (!card) return;
             card.click();
             var photo = params.get('photo');
-            if (photo !== null && /^\d+$/.test(photo)) openLightbox(Number(photo));
+            var photoId = params.get('photo_id');
+            if (photoId) {
+                var match = lightboxPhotos.findIndex(function (item) { return item.id === photoId; });
+                if (match >= 0) openLightbox(match);
+            } else if (photo !== null && /^\d+$/.test(photo)) openLightbox(Number(photo));
         }
 
         function imageTag(photo) {

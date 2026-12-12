@@ -23,7 +23,7 @@ import {
 import {
     defaultContent,
     getPublicContent,
-    getPublicPosts,
+    getPublicPost,
     normalizeContent,
 } from '../content';
 import {
@@ -473,13 +473,9 @@ export async function handleStandalonePostPage(req: Request, env: Env): Promise<
     const siteContent = await getPublicContent(env);
     const siteName = String(siteContent.site_name || '').trim() || 'LiquidHome';
     const introAnimEnabled = (siteContent.module_switches?.intro_animation ?? true) !== false;
-    let post: Awaited<ReturnType<typeof getPublicPosts>>[number] | null = null;
-    if (siteContent.posts_enabled) {
-        const posts = await getPublicPosts(env);
-        post = posts.find((p) => p.id === id) || null;
-    }
+    const post = siteContent.posts_enabled ? await getPublicPost(env, id) : null;
     const title = post?.title || '帖子暂不可用';
-    const description = limitStr(post?.subtitle || '这篇帖子不存在或尚未公开。', 160);
+    const description = post ? limitStr(post.subtitle || title, 160) : '这篇帖子不存在或尚未公开。';
     const status = post ? 200 : 404;
     const avatarRaw = String(siteContent.avatar || '').trim();
     const coverRaw = post && typeof post.cover === 'string' ? post.cover.trim() : '';
@@ -522,15 +518,15 @@ export async function handleStandalonePostPage(req: Request, env: Env): Promise<
     <link rel="stylesheet" href="style/experience.css?v=20261006-3">
     <link rel="stylesheet" href="style/features.css?v=20261207-4"><link rel="stylesheet" href="style/netease-player.css?v=20261012-4">
     <script src="js/site-experience.js?v=20261006-2" defer></script>
-    <script src="js/site-library.js?v=20261208-2" defer></script>
+    <script src="js/site-library.js?v=20261212-1" defer></script>
     <script src="js/site-search.js?v=20261008" defer></script>
-    <script src="js/post-tools.js?v=20261207-4" defer></script>
+    <script src="js/post-tools.js?v=20261212-1" defer></script>
     <script src="js/community.js?v=20261008" defer></script>
     <script src="js/pwa.js?v=20261013-3" defer></script>
     <link rel="stylesheet" href="style/glass-tokens.css?v=20261208-1">
     <link rel="stylesheet" href="style/glass.css?v=20261209-3">
     <script src="js/i18n.js?v=20261209-1" defer></script>
-    <script src="js/glass.js?v=20261209-2" defer></script>
+    <script src="js/glass.js?v=20261212-1" defer></script>
 </head>
 <body class="inner-page">
     <a class="skip-link" id="skipLink" href="#pageContent">跳到主要内容</a>
@@ -549,7 +545,7 @@ export async function handleStandalonePostPage(req: Request, env: Env): Promise<
         </article>
         <footer class="site-footer"><span class="lh-icp-slot">Powered by LiquidHome · by XiGua_Ohh</span></footer>
     </main><script src="js/top-nav.js?v=20261006" defer></script>
-    <script src="js/global-shell.js?v=20261209-1" defer></script><script src="js/music-tools.js?v=20261012-4" defer></script><script src="js/global-nav.js?v=20261107-2" defer></script>
+    <script src="js/global-shell.js?v=20261212-1" defer></script><script src="js/music-tools.js?v=20261212-1" defer></script><script src="js/global-nav.js?v=20261107-2" defer></script>
 </body>
 </html>`;
 

@@ -279,26 +279,51 @@ function lh_updater_build_advisory(string $level, bool $hasUpdate, int $skippedC
     return "💡 发现新版本{$countText}：包含功能或体验改进，更新前建议先备份内容数据。";
 }
 
-function lh_updater_check_remote(): array
+function lh_updater_check_remote(?callable $get = null): array
 {
+    $get ??= 'lh_updater_http_get';
     $relUrl = 'https://api.github.com/repos/' . LH_UPSTREAM_REPO . '/releases?per_page=15';
-    $res = lh_updater_http_get($relUrl, 2 * 1024 * 1024, 12);
+    $res = $get($relUrl . '&page=1', 2 * 1024 * 1024, 12);
 
     if ($res['status'] === 200) {
         $rawList = json_decode($res['body'], true);
-        if (is_array($rawList)) {
+        if (!str_starts_with(ltrim($res['body']), '[') || !is_array($rawList) || !array_is_list($rawList)) {
+            throw new RuntimeException('上游发布记录格式无效，请稍后再试。');
+        }
+        if ($rawList) {
             $stable = [];
-            foreach ($rawList as $r) {
-                if (!is_array($r) || !empty($r['draft']) || !empty($r['prerelease']) || empty($r['tag_name'])) {
-                    continue;
+            $partial = true;
+            for ($page = 1; $page <= 10; $page++) {
+                $reachedCurrent = false;
+                foreach ($rawList as $r) {
+                    if (!is_array($r) || !empty($r['draft']) || !empty($r['prerelease']) || empty($r['tag_name'])) {
+                        continue;
+                    }
+                    $tag = (string) $r['tag_name'];
+                    $ver = ltrim($tag, 'vV');
+                    if (!lh_updater_parse_semver($ver)['valid']) {
+                        continue;
+                    }
+                    $reachedCurrent = $reachedCurrent || lh_updater_compare_version($ver, LH_APP_VERSION) === 0;
+                    $body = (string) ($r['body'] ?? '');
+                    $level = lh_updater_classify_level(($r['name'] ?? '') . "\n" . $body);
+                    $r['body'] = lh_limit_str($body, 2500);
+                    $stable[$ver] = ['raw' => $r, 'tag' => $tag, 'version' => $ver, 'level' => $level];
                 }
-                $tag = (string) $r['tag_name'];
-                $ver = ltrim($tag, 'vV');
-                if (!lh_updater_parse_semver($ver)['valid']) {
-                    continue;
+                if ($reachedCurrent || count($rawList) < 15) {
+                    $partial = false;
+                    break;
                 }
-                $stable[] = ['raw' => $r, 'tag' => $tag, 'version' => $ver];
+                if ($page === 10) break;
+                try {
+                    $next = $get($relUrl . '&page=' . ($page + 1), 2 * 1024 * 1024, 12);
+                    $rawList = $next['status'] === 200 ? json_decode($next['body'], true) : null;
+                    if (!is_array($rawList) || !array_is_list($rawList) || !str_starts_with(ltrim($next['body']), '[')) break;
+                } catch (Throwable $e) {
+                    break;
+                }
             }
+            if ($partial && !$stable) throw new RuntimeException('无法完整读取上游发布记录，请稍后再试。');
             usort($stable, static fn(array $a, array $b): int => lh_updater_compare_version($b['version'], $a['version']));
 
             if ($stable) {
@@ -328,18 +353,15 @@ function lh_updater_check_remote(): array
                             'name' => (string) ($item['raw']['name'] ?? $item['tag']),
                             'published_at' => (string) ($item['raw']['published_at'] ?? ''),
                             'html_url' => (string) ($item['raw']['html_url'] ?? 'https://github.com/' . LH_UPSTREAM_REPO . '/releases/tag/' . rawurlencode($item['tag'])),
-                            'level' => lh_updater_classify_level((string) ($item['raw']['name'] ?? '') . "\n" . $notes),
+                            'level' => $item['level'],
                             'notes' => $notes,
                         ];
-                        if (count($pending) >= 10) {
-                            break;
-                        }
                     }
                 }
 
                 $hasUpdate = lh_updater_compare_version($latestVersion, LH_APP_VERSION) > 0;
                 $latestNotes = lh_limit_str((string) ($rel['body'] ?? ''), 2500);
-                $updateLevel = lh_updater_classify_level((string) ($rel['name'] ?? '') . "\n" . $latestNotes);
+                $updateLevel = $top['level'];
                 if ($pending) {
                     $updateLevel = 'normal';
                     foreach ($pending as $p) {
@@ -370,7 +392,9 @@ function lh_updater_check_remote(): array
                     'has_checksum' => $shaAsset !== null,
                     'has_update' => $hasUpdate,
                     'update_level' => $updateLevel,
-                    'advisory' => lh_updater_build_advisory($updateLevel, $hasUpdate, count($pending) ?: ($hasUpdate ? 1 : 0)),
+                    'partial' => $partial,
+                    'advisory' => ($partial ? '仅获取部分发布记录，可能遗漏重要更新，请核对上游发布页。' : '')
+                        . lh_updater_build_advisory($updateLevel, $hasUpdate, $partial ? 0 : count($pending)),
                     'backup_recommended' => $hasUpdate,
                     'skipped_count' => count($pending),
                     'compare_url' => $hasUpdate ? 'https://github.com/' . LH_UPSTREAM_REPO . '/compare/v' . rawurlencode(LH_APP_VERSION) . '...' . rawurlencode($tag) : '',
@@ -381,7 +405,7 @@ function lh_updater_check_remote(): array
     }
 
     if ($res['status'] === 404 || $res['status'] === 200) {
-        $commitRes = lh_updater_http_get('https://api.github.com/repos/' . LH_UPSTREAM_REPO . '/commits/main', 1024 * 1024, 12);
+        $commitRes = $get('https://api.github.com/repos/' . LH_UPSTREAM_REPO . '/commits/main', 1024 * 1024, 12);
         if ($commitRes['status'] === 200) {
             $c = json_decode($commitRes['body'], true);
             $sha = (string) ($c['sha'] ?? '');
@@ -624,7 +648,7 @@ function lh_updater_atomic_copy_bytes(string $destPath, string $bytes): void
 {
     lh_ensure_dir(dirname($destPath), 0755);
     $tmp = $destPath . '.lh_upd_' . bin2hex(random_bytes(4));
-    if (@file_put_contents($tmp, $bytes, LOCK_EX) === false) {
+    if (@file_put_contents($tmp, $bytes, LOCK_EX) !== strlen($bytes)) {
         @unlink($tmp);
         throw new RuntimeException('写入目标文件失败：' . $destPath);
     }
@@ -729,6 +753,7 @@ function lh_updater_rollback(string $backupId): array
         }
         $targetFileSet[$area . '/' . $rel] = true;
         $toRestore[] = [
+            'name' => $area . '/' . $rel,
             'dest' => rtrim($area === 'app' ? LH_APP_DIR : LH_PUBLIC_DIR, '/\\') . '/' . $rel,
             'bytes' => $bytes,
         ];
@@ -737,7 +762,9 @@ function lh_updater_rollback(string $backupId): array
         throw new RuntimeException('回滚备份中没有任何有效程序文件，已中止回滚。');
     }
 
-    // 阶段二：记录每个目标文件回滚前状态并原子覆盖，任一失败立即逆序撤销，绝不留下新旧混合版本
+    // 回滚前的原件也要落盘，防止撤销写入再次失败后只有目标版本可用。
+    $undoName = 'undo_' . bin2hex(random_bytes(8));
+    $undoDir = lh_updater_backups_dir() . '/' . $undoName;
     $writtenUndo = [];
     $restored = 0;
     try {
@@ -748,30 +775,45 @@ function lh_updater_rollback(string $backupId): array
             if ($existed && $prevBytes === false) {
                 throw new RuntimeException('无法读取待替换文件的原状态：' . $dest);
             }
+            if ($existed) {
+                lh_atomic_write_raw($undoDir . '/' . $item['name'], $prevBytes);
+            }
+            lh_updater_atomic_copy_bytes($dest, $item['bytes']);
             $writtenUndo[] = [
+                'name' => $item['name'],
                 'dest' => $dest,
                 'existed' => $existed,
                 'bytes' => is_string($prevBytes) ? $prevBytes : '',
             ];
-            lh_updater_atomic_copy_bytes($dest, $item['bytes']);
             $restored++;
         }
     } catch (Throwable $e) {
+        $failed = [];
         foreach (array_reverse($writtenUndo) as $undo) {
             try {
                 if ($undo['existed']) {
                     lh_updater_atomic_copy_bytes($undo['dest'], $undo['bytes']);
-                } elseif (is_file($undo['dest'])) {
-                    @unlink($undo['dest']);
+                } elseif (file_exists($undo['dest']) && !@unlink($undo['dest'])) {
+                    throw new RuntimeException('无法移除新建文件。');
                 }
-            } catch (Throwable $ignored) {
+            } catch (Throwable $undoError) {
+                $failed[] = $undo['name'] . ($undo['existed'] ? '（回写失败）' : '（删除失败）');
+                error_log('[LiquidHome rollback] ' . $undo['name'] . ': ' . $undoError->getMessage());
             }
         }
-        throw new RuntimeException('回滚写入文件失败，已自动撤销本次改动并恢复更新前状态：' . $e->getMessage());
+        if ($failed) {
+            throw new RuntimeException('回滚中断，以下文件未能撤销：' . implode('、', $failed)
+                . '。请修复磁盘空间或权限，再从 update_backups/' . $undoName
+                . '/ 手动回写原文件并移除新增文件，或重试回滚至 ' . $backupId . '。', 0, $e);
+        }
+        lh_updater_delete_dir($undoDir);
+        throw new RuntimeException('回滚写入失败，已撤销本次回滚的改动：' . $e->getMessage(), 0, $e);
     }
+    lh_updater_delete_dir($undoDir);
 
     // 清理目标备份及其之后升级过程中新增的、且不在目标备份清单内的文件
     $removed = 0;
+    $notRemoved = [];
     $baseBackups = lh_updater_backups_dir();
     foreach (lh_updater_list_backups() as $meta) {
         if (strcmp((string) $meta['id'], $backupId) < 0) {
@@ -793,15 +835,23 @@ function lh_updater_rollback(string $backupId): array
             }
             $destBase = $area === 'app' ? LH_APP_DIR : LH_PUBLIC_DIR;
             $dest = rtrim($destBase, '/\\') . '/' . $rel;
-            if (is_file($dest) && !is_link($dest) && @unlink($dest)) {
-                $removed++;
-                lh_updater_prune_empty_parents($dest, $destBase);
+            if (is_file($dest) && !is_link($dest)) {
+                if (@unlink($dest)) {
+                    $removed++;
+                    lh_updater_prune_empty_parents($dest, $destBase);
+                } else {
+                    $notRemoved[] = $area . '/' . $rel;
+                }
             }
         }
     }
 
     if (function_exists('opcache_reset')) {
         @opcache_reset();
+    }
+
+    if ($notRemoved) {
+        throw new RuntimeException('回滚未完成，请核对备份 ' . $backupId . ' 并手动移除残留文件：' . implode('、', $notRemoved));
     }
 
     return [

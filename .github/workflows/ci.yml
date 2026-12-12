@@ -31,7 +31,7 @@ jobs:
           node-version: "22"
 
       - name: PHP syntax lint
-        run: find app public -type f -name '*.php' -print0 | xargs -0 -n1 php -l
+        run: find app public scripts -type f -name '*.php' -print0 | xargs -0 -n1 php -l
 
       - name: JavaScript syntax check
         run: |
@@ -43,13 +43,13 @@ jobs:
           node --check dist-demo/demo-mock.js
           rm -rf dist-demo
 
-      - name: Run runtime security & E2E integration suite (SQLite + File)
-        run: node scripts/ci-e2e.mjs
-
       - name: Install Cloudflare Worker devDependencies
         run: npm ci
 
-      - name: Typecheck & Cloudflare Workers (D1 + R2) E2E suite
+      - name: Build assets and typecheck Workers
+        run: npm run cf:typecheck
+
+      - name: Run local regression tests and isolated PHP and Workers E2E
         run: |
-          npm run cf:typecheck
-          npm run cf:e2e
+          python3 -I -B scripts/bridge-regression.py
+          npm test

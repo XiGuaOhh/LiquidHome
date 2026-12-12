@@ -413,6 +413,8 @@ if ($ttl < 10 || $ttl > 86400) {
     $ttl = 20;
 }
 
+$gapLimit = max(600, min(3600, (int) ($input['poll_interval_seconds'] ?? 120)) * 2);
+$previousDay = is_array($input['previous_day'] ?? null) ? $input['previous_day'] : [];
 $todaySeconds = max(0, min(86400, (int) ($input['today_seconds'] ?? 0)));
 $cache = [
     'configured'      => true,
@@ -441,7 +443,7 @@ $cache = [
 
 try {
     $duplicate = false;
-    lh_update('vrc_status', static function (array $prev) use ($cache, $replayKey, $expiresAt, $status, $worldLabel, $todaySeconds, &$duplicate): array {
+    lh_update('vrc_status', static function (array $prev) use ($cache, $replayKey, $expiresAt, $status, $worldLabel, $todaySeconds, $gapLimit, $previousDay, &$duplicate): array {
         $now = time();
         if (!lh_vrc_claim_nonce($prev, $replayKey, $expiresAt, $now)) {
             $duplicate = true;
@@ -454,12 +456,22 @@ try {
         $prevTime = !empty($prev['updated_at']) ? (int) strtotime((string) $prev['updated_at']) : 0;
         $prevUpdatedDay = $prevTime > 0 ? date('Y-m-d', $prevTime) : '';
         $rawBridge = is_array($prev['_raw_bridge_today'] ?? null) ? $prev['_raw_bridge_today'] : null;
+        $yesterday = date('Y-m-d', strtotime('yesterday', $now));
+        $closedDay = $prev['_bridge_closed_day'] ?? '';
+        $closingDelta = 0;
+        if (($previousDay['date'] ?? '') === $yesterday && $closedDay !== $yesterday) {
+            $closingDelta = max(0, min($gapLimit, (int) ($previousDay['delta'] ?? 0)));
+            $hist[$yesterday] = min(86400, max((int) ($hist[$yesterday] ?? 0) + $closingDelta, (int) ($previousDay['seconds'] ?? 0)));
+            $closedDay = $yesterday;
+        }
         if ($rawBridge !== null && (string) ($rawBridge['date'] ?? '') === $todayKey) {
             $prevRaw = max(0, (int) ($rawBridge['seconds'] ?? 0));
-            $liveDelta = $todaySeconds >= $prevRaw ? min(600, $todaySeconds - $prevRaw) : min(600, $todaySeconds);
+            $liveDelta = $todaySeconds >= $prevRaw ? min($gapLimit, $todaySeconds - $prevRaw) : min($gapLimit, $todaySeconds);
+        } elseif ($rawBridge !== null) {
+            $liveDelta = min($gapLimit, $todaySeconds);
         } else {
             $liveDelta = ($status !== 'offline' && $prevUpdatedDay === $todayKey && $prevTime > 0 && $now >= $prevTime)
-                ? min(600, $now - $prevTime)
+                ? min($gapLimit, $now - $prevTime)
                 : 0;
         }
         $effectiveToday = min(86400, max((int) ($hist[$todayKey] ?? 0) + $liveDelta, $todaySeconds));
@@ -473,7 +485,7 @@ try {
         $worldStats = lh_vrc_filtered_world_stats($prev);
         $isPublicRoom = $status !== 'offline' && $worldLabel !== '';
         if ($isPublicRoom) {
-            $delta = ($prevTime > 0 && $now >= $prevTime) ? min(600, $now - $prevTime) : 0;
+            $delta = ($prevTime > 0 && $now >= $prevTime) ? min($gapLimit, $now - $prevTime) : 0;
             $prevWorld = is_array($prev['profile'] ?? null) ? (string) ($prev['profile']['world_label'] ?? '') : '';
             $entry = is_array($worldStats[$worldLabel] ?? null) ? $worldStats[$worldLabel] : ['visits' => 0, 'seconds' => 0];
             if ($prevWorld !== $worldLabel || $entry['visits'] === 0) {
@@ -489,6 +501,7 @@ try {
 
         $next = $cache;
         $next['profile']['today_seconds'] = $effectiveToday;
+        $next['_bridge_closed_day'] = $closedDay;
         $next['_raw_bridge_today'] = ['date' => $todayKey, 'seconds' => $todaySeconds];
         $next['_recent_sigs'] = $prev['_recent_sigs'];
         $next['daily_history'] = $hist;

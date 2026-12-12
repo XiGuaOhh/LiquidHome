@@ -90,7 +90,7 @@ function buildStaticPostHtml() {
         .replace("<?= $introAnimEnabled ? '' : ' data-intro-off=\"1\"' ?>", '')
         .replace(/<\?=\s*\$escape\(\$post\['created_at'\]\s*\?\?\s*''\)\s*\?>[\s\S]*?\?>/g, '')
         .replace(/<\?php\s+if\s*\(\$post\):\s*\?>[\s\S]*?<\?php\s+endif;\s*\?>/g, '<div id="standalonePostContent" data-post-id=""><p class="feature-empty">正在读取帖子…</p></div>');
-    html = injectHeadScript(html, 'demo-mock.js?v=20261207-3');
+    html = injectHeadScript(html, 'demo-mock.js?v=20261212-1');
     fs.writeFileSync(path.join(OUT_DIR, 'post.html'), html, 'utf8');
 }
 
@@ -116,7 +116,14 @@ function buildStaticAdminPages() {
             '<div class="lh-topbar-actions">',
             '<div class="lh-topbar-actions"><span class="lh-badge lh-badge-accent">沙盒演示模式 · 改动仅存在当前浏览器</span><button type="button" class="lh-btn lh-btn-sm" id="lhDemoResetBtn">重置演示数据</button>'
         );
-    dash = injectHeadScript(dash, '../demo-mock.js?v=20261207-3');
+    for (const id of [
+        'uploadAvatarBtn', 'resetAvatarBtn', 'resetBgBtn', 'saveVrcSecretBtn', 'saveSmtpBtn', 'testSmtpBtn',
+        'checkpointBtn', 'uploadRestoreBtn', 'createBackupBtn', 'updaterQuickBackupBtn', 'changePassBtn',
+        'ncSaveEndpointBtn', 'ncQrBtn', 'ncRefreshBtn', 'ncDisconnectBtn', 'ncPublishBtn', 'saveLyricsBtn',
+    ]) {
+        dash = dash.replace(`id="${id}"`, `id="${id}" disabled title="演示环境暂不支持此操作"`);
+    }
+    dash = injectHeadScript(dash, '../demo-mock.js?v=20261212-1');
     fs.writeFileSync(path.join(outAdmin, 'dashboard.html'), dash, 'utf8');
 
     // 2. admin/index.html -> 一键演示登录页
@@ -127,7 +134,7 @@ function buildStaticAdminPages() {
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>后台演示入口 - XiGua_Ohh · LiquidHome</title>
     <link rel="icon" href="../assets/app-icon.svg" type="image/svg+xml">
-    <script src="../demo-mock.js?v=20261207-3"></script>
+    <script src="../demo-mock.js?v=20261212-1"></script>
     <script>(function(r){try{var d=localStorage.getItem('gScheme')==='dark';r.setAttribute('data-g-scheme',d?'dark':'light');}catch(e){r.setAttribute('data-g-scheme','light');}})(document.documentElement);</script>
     <link rel="stylesheet" href="../style/glass-tokens.css?v=20261208-1">
     <link rel="stylesheet" href="../style/admin-glass.css?v=20261208-1">
@@ -226,12 +233,6 @@ function buildDemoMockJs() {
         logs: [
             { id: 'log_demo_1', time: '2026-12-06 12:00:00', ip: '127.0.0.1', user: 'demo_admin', action: 'install', detail: '初始化在线沙盒演示环境', result: 'success' }
         ],
-        backups: [
-            { filename: 'backup_20261206_120000_demo0001.json', size: 8192, created_at: '2026-12-06T12:00:00+00:00' }
-        ],
-        history: [
-            { id: '20261206120000_content_000000000001', kind: 'content', created_at: '2026-12-06T12:00:00+00:00', label: '初始演示快照', bytes: 2048 }
-        ],
         vrc_status: {
             configured: true,
             available: true,
@@ -312,7 +313,7 @@ function buildDemoMockJs() {
     }
 
     function setStore(key, val) {
-        try { localStorage.setItem(STORE_PREFIX + key, JSON.stringify(val)); } catch (e) {}
+        localStorage.setItem(STORE_PREFIX + key, JSON.stringify(val));
         return val;
     }
 
@@ -346,6 +347,7 @@ function buildDemoMockJs() {
 
     async function handleMock(urlStr, init) {
         const u = new URL(urlStr, location.href);
+        const unsupported = () => jsonRes({ success: false, message: '演示环境暂不支持此操作。' }, 501);
         const ep = u.pathname.split('/').pop();
         const action = u.searchParams.get('action') || '';
         const method = ((init && init.method) || 'GET').toUpperCase();
@@ -389,14 +391,15 @@ function buildDemoMockJs() {
                 const albums = await getStore('photos');
                 const photos = [];
                 albums.forEach((a) => {
-                    (a.photos || []).forEach((p, idx) => photos.push({
+                    let index = 0;
+                    const add = (p, node_title) => photos.push({
                         key: p.url, url: p.url, preview_url: p.preview_url || p.url, thumbnail: p.thumbnail || p.url,
-                        caption: p.caption || '', album_id: a.id, album_title: a.title, link: 'photowall.html?album=' + encodeURIComponent(a.id) + '&photo=' + idx
-                    }));
-                    (a.timeline || []).forEach((n) => (n.photos || []).forEach((p, idx) => photos.push({
-                        key: p.url, url: p.url, preview_url: p.preview_url || p.url, thumbnail: p.thumbnail || p.url,
-                        caption: p.caption || '', album_id: a.id, album_title: a.title, node_title: n.title, link: 'photowall.html?album=' + encodeURIComponent(a.id) + '&photo=' + idx
-                    })));
+                        caption: p.caption || '', album_id: a.id, album_title: a.title, node_title,
+                        link: 'photowall.html?album=' + encodeURIComponent(a.id) + '&photo=' + index++
+                            + (p.id ? '&photo_id=' + encodeURIComponent(p.id) : '')
+                    });
+                    (a.timeline || []).forEach((n) => (n.photos || []).forEach((p) => add(p, n.title)));
+                    (a.photos || []).forEach((p) => add(p, '未归档照片'));
                 });
                 return jsonRes({ success: true, data: { enabled: !!settings.enabled, photos, interval: settings.interval || 6, order: settings.order || 'wall' } });
             }
@@ -408,10 +411,13 @@ function buildDemoMockJs() {
         }
 
         if (ep === 'photo-wall.php') {
-            if (method === 'GET') return jsonRes({ success: true, data: await getStore('photos') });
+            const data = await getStore('photos');
+            const version = JSON.stringify(data);
+            if (method === 'GET') return jsonRes({ success: true, data, version });
             if (body && Array.isArray(body.albums)) {
+                if (version !== body.version) return jsonRes({ success: false, message: '其他窗口已更新相册，请保留草稿并合并。' }, 409);
                 setStore('photos', body.albums);
-                return jsonRes({ success: true, message: '演示相册已保存至本地浏览器', data: body.albums });
+                return jsonRes({ success: true, message: '演示相册已保存至本地浏览器', data: body.albums, version: JSON.stringify(body.albums) });
             }
             return jsonRes({ success: true, data: [{ url: 'assets/demo-photo-1.svg', thumbnail: 'assets/demo-photo-1.svg', caption: '沙盒示例图片' }], warnings: [] });
         }
@@ -419,7 +425,9 @@ function buildDemoMockJs() {
         if (ep === 'home-carousel.php') {
             if (method === 'GET') {
                 const albums = await getStore('photos');
-                return jsonRes({ success: true, data: { settings: await getStore('carousel'), catalog: { albums: albums.map((a) => ({ id: a.id, title: a.title, count: (a.photos || []).length, nodes: [] })), photos: [] } } });
+                const items = albums.map((a) => ({ id: a.id, title: a.title, count: (a.photos || []).length
+                    + (a.timeline || []).reduce((n, node) => n + (node.photos || []).length, 0), nodes: [] }));
+                return jsonRes({ success: true, data: { settings: await getStore('carousel'), catalog: { albums: items, photos: [] } } });
             }
             setStore('carousel', body);
             return jsonRes({ success: true, message: '轮播设置已保存至本地浏览器', data: body });
@@ -542,14 +550,14 @@ function buildDemoMockJs() {
                 const c = await getStore('content');
                 return jsonRes({ success: true, data: (c.music_player && c.music_player.playlist) || [] });
             }
-            return jsonRes({ success: true, message: '歌词已保存（本地演示）' });
+            return unsupported();
         }
 
         if (ep === 'netease-public.php') return jsonRes({ success: true, data: { enabled: false, playlists: [] } });
-        if (ep === 'netease.php') return jsonRes({ success: true, data: { endpoint: '', connected: false, profile: null, enabled: false, use_cookie_for_tracks: false, selected: [], catalog: [], synced_at: '' }, message: '演示环境未连接外部网易云服务' });
+        if (ep === 'netease.php') return method === 'GET' ? jsonRes({ success: true, data: { endpoint: '', connected: false, profile: null, enabled: false, use_cookie_for_tracks: false, selected: [], catalog: [], synced_at: '' }, message: '演示环境未连接外部网易云服务' }) : unsupported();
         if (ep === 'content-history.php') {
-            if (action === 'list') return jsonRes({ success: true, data: await getStore('history'), storage: { temporary: false, message: '' } });
-            return jsonRes({ success: true, message: '演示快照操作已完成' });
+            if (action === 'list') return jsonRes({ success: true, data: [], storage: { temporary: true, message: '演示环境不提供快照。' } });
+            return unsupported();
         }
         if (ep === 'save-background.php') return jsonRes({ success: true, message: '演示环境背景已模拟保存', data: { bg_mode: 'default', bg_image: '' } });
         if (ep === 'private-media.php') return new Response('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><rect width="120" height="80" fill="#2d213c"/><text x="60" y="45" fill="#efbdff" font-size="12" text-anchor="middle">Demo Image</text></svg>', { status: 200, headers: { 'Content-Type': 'image/svg+xml' } });
@@ -614,7 +622,8 @@ function buildDemoMockJs() {
                     }
                 });
             }
-            return jsonRes({ success: true, message: '演示环境已模拟触发同步与 Cloudflare 部署', data: { workflow_run_id: 1001 } });
+            if (action === 'trigger_cf_update') return jsonRes({ success: true, message: '演示环境已模拟触发同步与 Cloudflare 部署', data: { workflow_run_id: 1001 } });
+            return unsupported();
         }
 
         if (ep === 'api.php') {
@@ -671,6 +680,19 @@ function buildDemoMockJs() {
                 return jsonRes({ success: true, message: '设置已保存到本地浏览器', data: c });
             }
             if (action === 'get_all_posts') return jsonRes({ success: true, data: await getStore('posts') });
+            if (action === 'batch_update_posts_status' || action === 'batch_delete_posts') {
+                const deleting = action === 'batch_delete_posts';
+                const ids = new Set(Array.isArray(body.ids) ? body.ids : []);
+                if (method !== 'POST' || !ids.size || (!deleting && typeof body.published !== 'boolean')) {
+                    return jsonRes({ success: false, message: '请检查所选帖子及操作。' }, 422);
+                }
+                const posts = await getStore('posts');
+                if (!posts.some((p) => ids.has(p.id))) return jsonRes({ success: false, message: '帖子不存在。' }, 404);
+                const next = deleting ? posts.filter((p) => !ids.has(p.id)) :
+                    posts.map((p) => ids.has(p.id) ? { ...p, published: body.published } : p);
+                setStore('posts', next);
+                return jsonRes({ success: true, message: '批量更改已保存至本地浏览器。' });
+            }
             if (action === 'upload_post_image' || action === 'upload_post_cover') {
                 return jsonRes({ success: true, message: '演示图片已模拟插入', data: { url: 'assets/demo-cover.svg' } });
             }
@@ -699,6 +721,15 @@ function buildDemoMockJs() {
                 return jsonRes({ success: true, message: '置顶状态已更新' });
             }
             if (action === 'get_messages') return jsonRes({ success: true, data: await getStore('messages') });
+            if (action === 'mark_read' || action === 'reply_message') {
+                const messages = await getStore('messages');
+                const msg = messages.find((m) => m.id === body.id);
+                if (!msg) return jsonRes({ success: false, message: '消息不存在。' }, 404);
+                msg.read = true;
+                if (action === 'reply_message') Object.assign(msg, { reply: body.reply, public_reply: !!body.public_reply });
+                setStore('messages', messages);
+                return jsonRes({ success: true, message: '已保存至本地浏览器，演示环境不会发信。' });
+            }
             if (action === 'delete_message') {
                 setStore('messages', (await getStore('messages')).filter((m) => m.id !== body.id));
                 return jsonRes({ success: true, message: '消息已删除' });
@@ -740,11 +771,12 @@ function buildDemoMockJs() {
             }
             if (action === 'get_smtp') return jsonRes({ success: true, data: { enabled: false, host: '', port: 465, encryption: 'ssl', username: '', from_name: 'LiquidHome', from_email: '', has_password: false } });
             if (action === 'get_operation_logs') return jsonRes({ success: true, data: await getStore('logs') });
-            if (action === 'list_backups') return jsonRes({ success: true, data: await getStore('backups') });
-            return jsonRes({ success: true, message: '沙盒演示操作已完成' });
+            if (action === 'clear_operation_logs') return jsonRes({ success: true, data: setStore('logs', []) });
+            if (action === 'list_backups') return jsonRes({ success: true, data: [] });
+            return unsupported();
         }
 
-        return rawFetch(urlStr, init);
+        return unsupported();
     }
 
     window.fetch = function (resource, init) {
@@ -752,7 +784,7 @@ function buildDemoMockJs() {
         try {
             const parsed = new URL(urlStr, location.href);
             if (parsed.origin === location.origin && /(?:^|\/)admin\/[a-z0-9_-]+\.php$/i.test(parsed.pathname)) {
-                return handleMock(parsed.href, init);
+                return handleMock(parsed.href, init).catch(() => jsonRes({ success: false, message: '演示操作失败，请检查浏览器存储权限和剩余空间。' }, 500));
             }
         } catch (e) {}
         return rawFetch(resource, init);
@@ -767,7 +799,7 @@ function injectMockIntoRootHtmls() {
     for (const f of htmls) {
         const p = path.join(OUT_DIR, f);
         let html = fs.readFileSync(p, 'utf8');
-        html = injectHeadScript(html, 'demo-mock.js?v=20261207-3');
+        html = injectHeadScript(html, 'demo-mock.js?v=20261212-1');
         fs.writeFileSync(p, html, 'utf8');
     }
 }

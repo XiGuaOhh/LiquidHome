@@ -41,7 +41,7 @@
         if (window.__globalMusicLoading) return;
         window.__globalMusicLoading = true;
         var script = document.createElement('script');
-        script.src = 'js/music-player.js?v=20261210-1';
+        script.src = 'js/music-player.js?v=20261212-1';
         document.body.appendChild(script);
     }
     function init() {

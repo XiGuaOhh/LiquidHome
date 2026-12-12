@@ -1,9 +1,13 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
+import { checkPublicPosts } from './post-e2e.mjs';
+import { checkBridge } from './bridge-e2e.mjs';
+import { checkEditor } from './editor-e2e.mjs';
+import { checkBackup, exchangeBackup } from './backup-e2e.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
+import { testSandbox, getFreePort } from './test-env.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -12,9 +16,11 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 
 function resolvePhpBinary() {
-    if (process.env.PHP_BINARY) return process.env.PHP_BINARY;
-    const probe = spawnSync('php', ['-v'], { stdio: 'ignore' });
-    if (probe.status === 0) return 'php';
+    if (process.env.PHP_BINARY && path.isAbsolute(process.env.PHP_BINARY)) return process.env.PHP_BINARY;
+    for (const folder of process.env.PATH.split(path.delimiter)) {
+        const binary = path.join(folder, process.platform === 'win32' ? 'php.exe' : 'php');
+        if (fs.existsSync(binary)) return binary;
+    }
     if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
         const pkgDir = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Packages');
         if (fs.existsSync(pkgDir)) {
@@ -30,19 +36,37 @@ function resolvePhpBinary() {
 }
 
 const PHP_BIN = resolvePhpBinary();
-const PORT = 18089;
+const PORT = await getFreePort();
 const BASE = `http://127.0.0.1:${PORT}`;
 
-// Always run inside an isolated OS temp directory so live storage/ and public/uploads/ are NEVER touched
-const SANDBOX_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'liquidhome-e2e-'));
+const sandbox = testSandbox();
+const SANDBOX_ROOT = sandbox.dir;
 const PUBLIC_DIR = path.join(SANDBOX_ROOT, 'public');
 const STORAGE_DIR = path.join(SANDBOX_ROOT, 'storage');
 const UPLOADS_DIR = path.join(PUBLIC_DIR, 'uploads');
 
+const phpEnv = {
+    ...sandbox.env, STORAGE_DIR, LH_TEST_STORAGE: STORAGE_DIR, LH_TEST_ROOT: SANDBOX_ROOT,
+    APP_SECRET: crypto.randomBytes(32).toString('hex'),
+};
+const phpOpts = { cwd: SANDBOX_ROOT, env: phpEnv, encoding: 'utf8', windowsHide: true };
+const phpPaths = ['session.save_path', 'sys_temp_dir', 'upload_tmp_dir'].flatMap(k => ['-d', k + '=' + SANDBOX_ROOT]);
+if (process.platform === 'win32') {
+    // Use only the extensions bundled with this CLI. Nested proc_open calls inherit the same ini.
+    phpEnv.PHPRC = path.join(SANDBOX_ROOT, 'php.ini');
+    phpEnv.PHP_INI_SCAN_DIR = path.join(SANDBOX_ROOT, 'ini.d');
+    fs.mkdirSync(phpEnv.PHP_INI_SCAN_DIR);
+    fs.writeFileSync(phpEnv.PHPRC, [
+        'extension_dir="' + path.join(path.dirname(PHP_BIN), 'ext') + '"',
+        ...['mbstring', 'exif', 'gd', 'fileinfo', 'openssl', 'pdo_sqlite', 'zip'].map(ext => 'extension=' + ext),
+        'post_max_size=32M', 'upload_max_filesize=24M',
+    ].join('\n'));
+}
+
 function copyDirFiltered(src, dst, skipNames = new Set()) {
     fs.mkdirSync(dst, { recursive: true });
     for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-        if (skipNames.has(entry.name)) continue;
+        if (entry.isSymbolicLink() || skipNames.has(entry.name) || /^\.env(?:\.|$)/.test(entry.name)) continue;
         const sPath = path.join(src, entry.name);
         const dPath = path.join(dst, entry.name);
         if (entry.isDirectory()) copyDirFiltered(sPath, dPath, skipNames);
@@ -54,12 +78,23 @@ function prepareSandbox() {
     copyDirFiltered(path.join(REPO_ROOT, 'app'), path.join(SANDBOX_ROOT, 'app'));
     copyDirFiltered(path.join(REPO_ROOT, 'public'), PUBLIC_DIR, new Set(['uploads']));
     copyDirFiltered(path.join(REPO_ROOT, 'storage.example'), path.join(SANDBOX_ROOT, 'storage.example'));
+    // Run this assertion in the copied bootstrap for every CLI process and HTTP request.
+    fs.appendFileSync(path.join(SANDBOX_ROOT, 'app', 'bootstrap.php'), `
+if (realpath(LH_STORAGE_DIR) === false || realpath(LH_STORAGE_DIR) !== realpath(getenv('LH_TEST_STORAGE'))
+    || !str_starts_with(realpath(LH_STORAGE_DIR), realpath(getenv('LH_TEST_ROOT')) . DIRECTORY_SEPARATOR)
+    || realpath(sys_get_temp_dir()) !== realpath(getenv('LH_TEST_ROOT'))
+    || getenv('DB_HOST') !== false || getenv('DB_SQLITE_PATH') !== false) {
+    throw new RuntimeException('Unsafe PHP test environment');
+}
+`);
+    fs.mkdirSync(STORAGE_DIR);
     fs.mkdirSync(UPLOADS_DIR, { recursive: true });
     fs.writeFileSync(path.join(UPLOADS_DIR, '.gitkeep'), '', 'utf8');
 }
 
 function resetSandboxRuntime() {
     fs.rmSync(STORAGE_DIR, { recursive: true, force: true });
+    fs.mkdirSync(STORAGE_DIR);
     if (fs.existsSync(UPLOADS_DIR)) {
         for (const entry of fs.readdirSync(UPLOADS_DIR)) {
             if (entry === '.gitkeep') continue;
@@ -113,19 +148,22 @@ class CookieClient {
 }
 
 function runPhpUnitChecks() {
-    const rootFwd = SANDBOX_ROOT.replace(/\\/g, '/');
+    const rootFwd = SANDBOX_ROOT.replace(/\\/g, '/').replaceAll("'", "\\'");
 
     // 1. Misconfigured STORAGE_DIR inside public/ MUST refuse to run
     const badStorageRun = spawnSync(
         PHP_BIN,
         ['-r', `require '${rootFwd}/app/bootstrap.php'; echo "BAD_ALLOWED";`],
-        { encoding: 'utf8', env: { ...process.env, STORAGE_DIR: `${rootFwd}/public/leaked_storage` } }
+        { ...phpOpts, env: { ...phpEnv, STORAGE_DIR: `${rootFwd}/public/leaked_storage` } }
     );
     assert.notEqual(badStorageRun.status, 0, 'Misconfigured STORAGE_DIR inside public/ must exit non-zero');
+    assert.match(badStorageRun.stderr, /STORAGE_DIR must be outside/);
     assert.ok(!badStorageRun.stdout.includes('BAD_ALLOWED'));
 
     // 2. SSRF, DNS-rebinding IP pin, relative URL, binary JPEG EXIF + GIF comment strip, and 64MP decompression-bomb OOM guard under 64M memory_limit
     const code = `
+function dns_get_record($host, $type) { return $host === 'localhost' ? [['ip' => '127.0.0.1']] : false; }
+function gethostbynamel($host) { return false; }
 require '${rootFwd}/app/bootstrap.php';
 require '${rootFwd}/app/media.php';
 
@@ -203,8 +241,6 @@ require_once '${rootFwd}/app/content.php';
 $tmpFileStorage = sys_get_temp_dir() . '/lh_atomic_file_' . bin2hex(random_bytes(4));
 mkdir($tmpFileStorage, 0750, true);
 $runFileSub = <<<'PHP'
-$storage = getenv('LH_TEST_STORAGE');
-define('STORAGE_DIR', $storage);
 require getenv('LH_TEST_ROOT') . '/app/bootstrap.php';
 require_once LH_APP_DIR . '/content.php';
 lh_atomic_write(LH_STORAGE_DIR . '/content.json', ['site_name' => 'BeforeFile'], 0600);
@@ -239,11 +275,11 @@ if (glob(LH_STORAGE_DIR . '/history/*.json')) {
 }
 echo "ATOMIC_FILE_OK\\n";
 PHP;
-$envFile = array_merge(getenv(), ['LH_TEST_STORAGE' => $tmpFileStorage, 'LH_TEST_ROOT' => '${rootFwd}']);
+$envFile = array_merge(getenv(), ['STORAGE_DIR' => $tmpFileStorage, 'LH_TEST_STORAGE' => $tmpFileStorage, 'LH_TEST_ROOT' => '${rootFwd}']);
 $tmpScript = $tmpFileStorage . '/run_file.php';
 file_put_contents($tmpScript, "<?php\\n" . $runFileSub);
 $procSpec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
-$proc = proc_open(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($tmpScript), $procSpec, $pipes, null, $envFile);
+$proc = proc_open([PHP_BINARY, $tmpScript], $procSpec, $pipes, null, $envFile);
 fclose($pipes[0]);
 $fOut = stream_get_contents($pipes[1]); fclose($pipes[1]);
 $fErr = stream_get_contents($pipes[2]); fclose($pipes[2]);
@@ -255,8 +291,6 @@ if ($fRc !== 0 || strpos($fOut, 'ATOMIC_FILE_OK') === false) {
 $tmpSqliteStorage = sys_get_temp_dir() . '/lh_atomic_sqlite_' . bin2hex(random_bytes(4));
 mkdir($tmpSqliteStorage, 0750, true);
 $runSqliteSub = <<<'PHP'
-$storage = getenv('LH_TEST_STORAGE');
-define('STORAGE_DIR', $storage);
 require getenv('LH_TEST_ROOT') . '/app/bootstrap.php';
 require_once LH_APP_DIR . '/content.php';
 $dbPath = LH_STORAGE_DIR . '/data/test.sqlite';
@@ -298,8 +332,8 @@ echo "ATOMIC_SQLITE_OK\\n";
 PHP;
 $tmpScriptSq = $tmpSqliteStorage . '/run_sq.php';
 file_put_contents($tmpScriptSq, "<?php\\n" . $runSqliteSub);
-$envSq = array_merge(getenv(), ['LH_TEST_STORAGE' => $tmpSqliteStorage, 'LH_TEST_ROOT' => '${rootFwd}']);
-$procSq = proc_open(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($tmpScriptSq), $procSpec, $pipesSq, null, $envSq);
+$envSq = array_merge(getenv(), ['STORAGE_DIR' => $tmpSqliteStorage, 'LH_TEST_STORAGE' => $tmpSqliteStorage, 'LH_TEST_ROOT' => '${rootFwd}']);
+$procSq = proc_open([PHP_BINARY, $tmpScriptSq], $procSpec, $pipesSq, null, $envSq);
 fclose($pipesSq[0]);
 $sOut = stream_get_contents($pipesSq[1]); fclose($pipesSq[1]);
 $sErr = stream_get_contents($pipesSq[2]); fclose($pipesSq[2]);
@@ -412,8 +446,8 @@ echo "UPD_ZIP_OK\\n";
 PHP;
     $tmpUpdScript = $tmpUpdRoot . '/run_upd.php';
     file_put_contents($tmpUpdScript, "<?php\\n" . $runUpdSub);
-    $envUpd = array_merge(getenv(), ['LH_UPD_ROOT' => $tmpUpdRoot, 'LH_UPD_ZIP' => $zipFile]);
-    $procUpd = proc_open(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($tmpUpdScript), $procSpec, $pipesUpd, null, $envUpd);
+    $envUpd = array_merge(getenv(), ['STORAGE_DIR' => $tmpUpdRoot . '/storage', 'LH_TEST_STORAGE' => $tmpUpdRoot . '/storage', 'LH_UPD_ROOT' => $tmpUpdRoot, 'LH_UPD_ZIP' => $zipFile]);
+    $procUpd = proc_open([PHP_BINARY, $tmpUpdScript], $procSpec, $pipesUpd, null, $envUpd);
     fclose($pipesUpd[0]);
     $uOut = stream_get_contents($pipesUpd[1]); fclose($pipesUpd[1]);
     $uErr = stream_get_contents($pipesUpd[2]); fclose($pipesUpd[2]);
@@ -423,15 +457,13 @@ PHP;
         fwrite(STDERR, "FAIL updater zip/rollback subtest rc=$uRc out=$uOut err=$uErr\\n"); exit(23);
     }
 } else {
-    lh_updater_delete_dir($tmpUpdRoot);
+    throw new RuntimeException('zip extension required for rollback tests');
 }
 
 // Photos history lookup must not be truncated by >100 snapshots from other kinds
 $tmpHistSto = sys_get_temp_dir() . '/lh_hist_scope_' . bin2hex(random_bytes(4));
 mkdir($tmpHistSto, 0750, true);
 $runHistScope = <<<'PHP'
-$storage = getenv('LH_TEST_STORAGE');
-define('STORAGE_DIR', $storage);
 require getenv('LH_TEST_ROOT') . '/app/bootstrap.php';
 $dbPath = LH_STORAGE_DIR . '/data/hist.sqlite';
 lh_ensure_dir(dirname($dbPath), 0750);
@@ -460,8 +492,8 @@ echo "HIST_SCOPE_OK\\n";
 PHP;
 $tmpHistScript = $tmpHistSto . '/run_hist.php';
 file_put_contents($tmpHistScript, "<?php\\n" . $runHistScope);
-$envHist = array_merge(getenv(), ['LH_TEST_STORAGE' => $tmpHistSto, 'LH_TEST_ROOT' => '${rootFwd}']);
-$procHist = proc_open(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($tmpHistScript), $procSpec, $pipesHist, null, $envHist);
+$envHist = array_merge(getenv(), ['STORAGE_DIR' => $tmpHistSto, 'LH_TEST_STORAGE' => $tmpHistSto, 'LH_TEST_ROOT' => '${rootFwd}']);
+$procHist = proc_open([PHP_BINARY, $tmpHistScript], $procSpec, $pipesHist, null, $envHist);
 fclose($pipesHist[0]);
 $hOut = stream_get_contents($pipesHist[1]); fclose($pipesHist[1]);
 $hErr = stream_get_contents($pipesHist[2]); fclose($pipesHist[2]);
@@ -475,8 +507,6 @@ if ($hRc !== 0 || strpos($hOut, 'HIST_SCOPE_OK') === false) {
 $tmpDeferSto = sys_get_temp_dir() . '/lh_defer_prune_' . bin2hex(random_bytes(4));
 mkdir($tmpDeferSto, 0750, true);
 $runDeferSub = <<<'PHP'
-$storage = getenv('LH_TEST_STORAGE');
-define('STORAGE_DIR', $storage);
 require getenv('LH_TEST_ROOT') . '/app/bootstrap.php';
 lh_atomic_write(LH_STORAGE_DIR . '/content.json', ['site_name' => 'OrigContent'], 0600);
 lh_atomic_write(LH_STORAGE_DIR . '/posts.json', [], 0600);
@@ -491,11 +521,11 @@ unlink(LH_STORAGE_DIR . '/posts.json');
 mkdir(LH_STORAGE_DIR . '/posts.json', 0750, true);
 $threw = false;
 try {
-    lh_write_kinds_atomic([
+    lh_file_restore_kinds_atomic([
         'content' => ['site_name' => 'NewContent'],
         'posts' => [['id' => 'p1', 'title' => 'T']],
     ], 'rollback_prune_check');
-} catch (Throwable $e) {
+} catch (RuntimeException $e) {
     $threw = true;
 }
 if (!$threw) { exit(51); }
@@ -509,7 +539,7 @@ PHP;
 $tmpDeferScript = $tmpDeferSto . '/run_defer.php';
 file_put_contents($tmpDeferScript, "<?php\\n" . $runDeferSub);
 $envDefer = array_merge(getenv(), ['STORAGE_DIR' => $tmpDeferSto, 'LH_TEST_STORAGE' => $tmpDeferSto, 'LH_TEST_ROOT' => '${rootFwd}']);
-$procDefer = proc_open(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($tmpDeferScript), $procSpec, $pipesDefer, null, $envDefer);
+$procDefer = proc_open([PHP_BINARY, $tmpDeferScript], $procSpec, $pipesDefer, null, $envDefer);
 fclose($pipesDefer[0]);
 $dOut = stream_get_contents($pipesDefer[1]); fclose($pipesDefer[1]);
 $dErr = stream_get_contents($pipesDefer[2]); fclose($pipesDefer[2]);
@@ -546,7 +576,9 @@ if (!$albumLimitCaught) {
 
 echo "UNIT_OK\\n";
 `;
-    const r = spawnSync(PHP_BIN, ['-d', 'memory_limit=64M', '-r', code], { encoding: 'utf8' });
+    const unit = path.join(SANDBOX_ROOT, 'unit.php');
+    fs.writeFileSync(unit, '<?php\n' + code);
+    const r = spawnSync(PHP_BIN, [...phpPaths, '-d', 'disable_functions=dns_get_record,gethostbynamel', '-d', 'memory_limit=64M', unit], phpOpts);
     assert.equal(r.status, 0, `PHP unit check failed: ${r.stdout} ${r.stderr}`);
     assert.match(r.stdout, /UNIT_OK/);
     console.log('[PASS] PHP security unit checks (STORAGE_DIR guard, 64MP OOM-safe EXIF strip, GIF comment strip, SSRF IP pin)');
@@ -607,6 +639,8 @@ async function runDriverSuite(driver) {
 
     const dashHtml = (await admin.request('GET', '/admin/dashboard.php')).text();
     const csrf = dashHtml.match(/<meta name="csrf-token" content="([a-f0-9]+)"/)[1];
+
+    await exchangeBackup(admin, csrf);
 
     // 3. Relative announcement link, contact/friends privacy switches, music autoplay/volume=30 & default_lang
     const ovCheck = (await admin.request('GET', '/admin/api.php?action=get_overview')).json();
@@ -733,6 +767,8 @@ async function runDriverSuite(driver) {
     assert.ok(ssrPost.text().includes('data-intro-off="1"'), 'PHP post.php must respect intro_animation=false');
     assert.ok(!/<script(?![^>]*\bsrc=)/i.test(ssrPost.text()), 'PHP post.php must not contain inline scripts');
 
+    await checkPublicPosts(anon, blogSaved.id, '小节 正文');
+
     // 3c. Favorability custom rules + batch update + batch delete
     await admin.request('POST', '/admin/api.php?action=save_content', { json: { favorability_enabled: true }, headers: { 'X-CSRF-Token': csrf } });
     await admin.request('POST', '/admin/favorability.php?action=save', { json: { username: 'BatchA', score: 20, update_date: '2026-12-07' }, headers: { 'X-CSRF-Token': csrf } });
@@ -763,6 +799,8 @@ async function runDriverSuite(driver) {
     const favQAfter = (await anon.request('GET', '/admin/favorability.php?action=query&username=BatchA')).json();
     assert.equal(favQAfter.found, false);
     assert.equal(favQAfter.rules.not_found_message, 'NotFoundCustom');
+
+    await checkBackup(admin, csrf, 'php');
 
     // 4. Fail-closed Origin/Referer check on anonymous POST + private message attachment isolation
     const rMissingOrigin = await anon.request('POST', '/admin/api.php?action=save_message', {
@@ -833,6 +871,34 @@ async function runDriverSuite(driver) {
     });
     assert.equal((await anon.request('GET', '/' + covUrl)).status, 404, 'Draft post cover must not remain publicly accessible');
 
+    if (driver === 'file') {
+        const photoFile = path.join(STORAGE_DIR, 'photo_wall.json');
+        const raw = fs.readFileSync(photoFile);
+        const url = '/admin/photo-wall.php';
+        const checkBlocked = async () => {
+            const get = await admin.request('GET', url);
+            assert.equal(get.status, 503);
+            assert.ok(!get.json().version);
+            const save = await admin.request('POST', url, {
+                headers: { 'X-CSRF-Token': csrf }, json: { version: crypto.createHash('sha256').update('[]').digest('hex'), albums: [] },
+            });
+            assert.equal(save.status, 503);
+        };
+        for (const value of ['', '{', '{}', 'null', '[{"photos":{}}]']) {
+            fs.writeFileSync(photoFile, value);
+            await checkBlocked();
+            assert.equal(fs.readFileSync(photoFile, 'utf8'), value);
+        }
+        fs.unlinkSync(photoFile);
+        await checkBlocked();
+        fs.mkdirSync(photoFile);
+        await checkBlocked();
+        fs.rmdirSync(photoFile);
+        fs.writeFileSync(photoFile, raw);
+        console.log('[PASS] F02 empty, malformed, missing and unreadable photo storage');
+    }
+    await checkEditor(admin, csrf);
+
     // 6. Photo wall upload, snapshot-protected retention & expired orphan cleanup
     const uploadPhotoWallFile = async () => {
         const fd = new FormData();
@@ -849,13 +915,13 @@ async function runDriverSuite(driver) {
     const uploadedPhoto = await uploadPhotoWallFile();
     const uploadedDiskPath = path.join(PUBLIC_DIR, uploadedPhoto.url);
     await admin.request('POST', '/admin/photo-wall.php', {
-        json: { albums: [{ id: 'alb_ci', title: 'CI相册', date: '', description: '', photos: [uploadedPhoto], timeline: [] }] },
+        json: { version: (await admin.request('GET', '/admin/photo-wall.php')).json().version, albums: [{ id: 'alb_ci', title: 'CI相册', date: '', description: '', photos: [uploadedPhoto], timeline: [] }] },
         headers: { 'X-CSRF-Token': csrf },
     });
     assert.ok(fs.existsSync(uploadedDiskPath));
     // 移除照片并保存，此时前一个版本留在 photos 历史快照中，磁盘图片不得被误删
     await admin.request('POST', '/admin/photo-wall.php', {
-        json: { albums: [{ id: 'alb_ci', title: 'CI相册', date: '', description: '', photos: [], timeline: [] }] },
+        json: { version: (await admin.request('GET', '/admin/photo-wall.php')).json().version, albums: [{ id: 'alb_ci', title: 'CI相册', date: '', description: '', photos: [], timeline: [] }] },
         headers: { 'X-CSRF-Token': csrf },
     });
     assert.ok(fs.existsSync(uploadedDiskPath), 'Photo referenced by valid history snapshot must be retained');
@@ -873,7 +939,7 @@ async function runDriverSuite(driver) {
     const threeHoursAgo = new Date(Date.now() - 3 * 3600 * 1000);
     fs.utimesSync(orphanDiskPath, threeHoursAgo, threeHoursAgo);
     await admin.request('POST', '/admin/photo-wall.php', {
-        json: { albums: [{ id: 'alb_ci', title: 'CI相册', date: '', description: '', photos: [uploadedPhoto], timeline: [] }] },
+        json: { version: (await admin.request('GET', '/admin/photo-wall.php')).json().version, albums: [{ id: 'alb_ci', title: 'CI相册', date: '', description: '', photos: [uploadedPhoto], timeline: [] }] },
         headers: { 'X-CSRF-Token': csrf },
     });
     assert.ok(!fs.existsSync(orphanDiskPath), 'Expired unreferenced upload must still be cleaned up');
@@ -947,7 +1013,7 @@ async function runDriverSuite(driver) {
     assert.equal(importedFav.data.score, 75);
 
     // VRCX historical heatmap & world stats import (idempotent merge + replay protection)
-    const appTz = process.env.APP_TIMEZONE || 'Asia/Shanghai';
+    const appTz = phpEnv.APP_TIMEZONE;
     const formatAppDate = (ms) => new Intl.DateTimeFormat('en-CA', {
         timeZone: appTz,
         year: 'numeric',
@@ -1002,6 +1068,8 @@ async function runDriverSuite(driver) {
     const afterHbSt = JSON.parse(afterHbRaw).data;
     assert.ok(afterHbSt.profile.today_seconds >= 3720, 'Live heartbeat delta must accumulate on top of imported today_seconds');
 
+    await checkBridge(admin, anon, csrf, vrcSec);
+
     // 8. Backup XSS sanitization + retraction + password rotation session invalidation
     const bkName = (await admin.request('POST', '/admin/api.php?action=export_backup', { json: { note: 'ci' }, headers: { 'X-CSRF-Token': csrf } })).json().data.filename;
     const bkPath = path.join(STORAGE_DIR, 'backups', bkName);
@@ -1017,13 +1085,18 @@ async function runDriverSuite(driver) {
     }];
     fs.writeFileSync(bkPath, JSON.stringify(bkObj), 'utf8');
     const resignCode = `
-        require '${SANDBOX_ROOT.replace(/\\/g, '/')}/app/bootstrap.php';
-        $p = '${bkPath.replace(/\\/g, '/')}';
+        require getenv('LH_TEST_ROOT') . '/app/bootstrap.php';
+        $p = LH_STORAGE_DIR . '/backups/' . basename($argv[1]);
         $b = json_decode(file_get_contents($p), true);
         $b['checksum'] = hash('sha256', lh_encode_json($b['data']));
         file_put_contents($p, lh_encode_json($b));
     `;
-    assert.equal(spawnSync(PHP_BIN, ['-r', resignCode]).status, 0);
+    assert.equal(spawnSync(PHP_BIN, [...phpPaths, '-r', resignCode, '--', bkName], phpOpts).status, 0);
+    assert.equal((await admin.request('POST', '/admin/api.php?action=restore_backup', { form: { file: bkName }, headers: { 'X-CSRF-Token': csrf } })).status, 422);
+    assert.equal((await anon.request('GET', '/admin/public-content.php?action=post&id=post_ci_xss')).status, 404);
+    bkObj.data.photos[0].photos.shift();
+    fs.writeFileSync(bkPath, JSON.stringify(bkObj), 'utf8');
+    assert.equal(spawnSync(PHP_BIN, [...phpPaths, '-r', resignCode, '--', bkName], phpOpts).status, 0);
     assert.equal((await admin.request('POST', '/admin/api.php?action=restore_backup', { form: { file: bkName }, headers: { 'X-CSRF-Token': csrf } })).status, 200);
 
     const restoredPost = (await anon.request('GET', '/admin/public-content.php?action=post&id=post_ci_xss')).json().data;
@@ -1165,33 +1238,59 @@ async function main() {
     let srv = null;
     try {
         runPhpUnitChecks();
-        let serverLogs = '';
-        srv = spawn(PHP_BIN, ['-d', 'opcache.jit=0', '-d', 'memory_limit=96M', '-S', `127.0.0.1:${PORT}`, '-t', PUBLIC_DIR], { stdio: ['ignore', 'pipe', 'pipe'] });
-        srv.stdout.on('data', (d) => { serverLogs += d.toString(); });
-        srv.stderr.on('data', (d) => { serverLogs += d.toString(); });
-
-        for (let i = 0; i < 40; i++) {
-            try {
-                const r = await fetch(`${BASE}/index.html`);
-                if (r.status === 200) break;
-            } catch {}
-            await new Promise((r) => setTimeout(r, 150));
+        const postTest = 'post-index-regressions.php';
+        fs.copyFileSync(path.join(__dirname, postTest), path.join(SANDBOX_ROOT, postTest));
+        for (const driver of ['file', 'sqlite']) {
+            const dir = path.join(SANDBOX_ROOT, 'post-index-' + driver);
+            fs.mkdirSync(dir);
+            const env = { ...phpEnv, DB_DRIVER: driver, STORAGE_DIR: dir, LH_TEST_STORAGE: dir };
+            const test = spawnSync(PHP_BIN, [...phpPaths, postTest], { ...phpOpts, env });
+            assert.equal(test.status, 0, test.stderr || String(test.error));
+            process.stdout.write(test.stdout);
         }
-        await runDriverSuite('sqlite');
-        await runDriverSuite('file');
-        assert.ok(!/Fatal error|Warning:|Deprecated:/i.test(serverLogs), `PHP server emitted errors:\n${serverLogs}`);
+        for (const preset of [false, true]) {
+            const env = { ...phpEnv };
+            if (preset) {
+                console.log('[S08] Preconfigured SQLite, empty storage and no APP_SECRET');
+                env.DB_DRIVER = 'sqlite';
+                delete env.APP_SECRET;
+            }
+            let serverLogs = '';
+            srv = spawn(PHP_BIN, [...phpPaths, '-d', 'opcache.jit=0', '-d', 'memory_limit=96M', '-S', `127.0.0.1:${PORT}`, '-t', PUBLIC_DIR], { ...phpOpts, env, stdio: ['ignore', 'pipe', 'pipe'] });
+            srv.stdout.on('data', (d) => { serverLogs += d.toString(); });
+            srv.stderr.on('data', (d) => { serverLogs += d.toString(); });
+
+            const marker = crypto.randomBytes(12).toString('hex');
+            fs.writeFileSync(path.join(PUBLIC_DIR, 'ready.txt'), marker);
+            let ready = false;
+            for (let i = 0; i < 40; i++) {
+                try {
+                    const r = await fetch(`${BASE}/ready.txt`, { redirect: 'manual' });
+                    if (r.status === 200 && await r.text() === marker) { ready = true; break; }
+                } catch {}
+                await new Promise((r) => setTimeout(r, 150));
+            }
+            assert.ok(ready && srv.exitCode === null, 'Isolated PHP server did not start: ' + serverLogs);
+            await runDriverSuite('sqlite');
+            if (!preset) await runDriverSuite('file');
+            assert.ok(!/Fatal error|Warning:|Deprecated:/i.test(serverLogs), `PHP server emitted errors:\n${serverLogs}`);
+            const exited = new Promise(resolve => srv.once('exit', resolve));
+            srv.kill();
+            await exited;
+            srv = null;
+        }
         console.log('\nALL CI SECURITY & ISOLATED SANDBOX E2E SUITES PASSED!');
     } finally {
         if (srv) {
             srv.kill();
             await new Promise((r) => setTimeout(r, 200));
         }
-        fs.rmSync(SANDBOX_ROOT, { recursive: true, force: true });
+        sandbox.cleanup();
     }
 }
 
 main().catch((err) => {
     console.error(err);
-    fs.rmSync(SANDBOX_ROOT, { recursive: true, force: true });
+    sandbox.cleanup();
     process.exit(1);
 });

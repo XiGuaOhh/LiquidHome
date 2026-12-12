@@ -28,3 +28,6 @@ node_modules/
 .wrangler/
 .cf-assets/
 worker/src/generated/
+
+# Per-run test sandboxes (never use site storage, local Wrangler state or external temp)
+/.lh-test-*/

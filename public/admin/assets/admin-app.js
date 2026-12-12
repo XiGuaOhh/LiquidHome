@@ -12,6 +12,10 @@
         posts: [],
         albums: [],
         albumsDirty: false,
+        albumsVersion: '',
+        albumsLoadId: 0,
+        albumsSaving: false,
+        albumsUploading: 0,
         albumOpen: new Set([0]),
         carousel: null,
         wall: [],
@@ -1344,7 +1348,7 @@
             </div>
             <div class="lh-editor-split" id="epSplit">
                 <div class="lh-editor-pane">
-                    <textarea class="lh-textarea lh-editor-textarea" id="epContent" placeholder="支持 Markdown 语法，或直接拖拽 / 粘贴截图上传插图...">${esc(p.format === 'markdown' ? (p.content_md || '') : (p.content || ''))}</textarea>
+                    <textarea class="lh-textarea lh-editor-textarea" id="epContent" placeholder="支持 Markdown 语法，或直接拖拽 / 粘贴截图上传插图..."></textarea>
                 </div>
                 <div class="lh-editor-preview" id="epPreview"></div>
             </div>
@@ -1363,6 +1367,8 @@
         `, true);
 
         const ta = $('#epContent', body);
+        // HTML 解析会吞掉 textarea 的首个换行，直接赋值保留原稿。
+        ta.value = p.format === 'markdown' ? (p.content_md || '') : (p.content || '');
         const fmtSel = $('#epFormat', body);
         const viewSel = $('#epViewMode', body);
         const split = $('#epSplit', body);
@@ -1475,28 +1481,32 @@
         $('#epSaveBtn', body).addEventListener('click', async () => {
             const fmt = fmtSel.value;
             const rawText = ta.value;
+            if (fmt === 'markdown' && Array.from(rawText).length > 200000) {
+                return toast('Markdown 原文最多 200,000 个字符。草稿已保留，请删减后再保存。', true);
+            }
             const compiledHtml = fmt === 'markdown' ? markdownToHtml(rawText) : rawText;
             try {
-                await request('api.php?action=save_post', {
-                    method: 'POST',
-                    json: {
-                        id: p.id,
-                        title: $('#epTitle', body).value.trim(),
-                        subtitle: $('#epSub', body).value.trim(),
-                        category: $('#epCategory', body).value.trim(),
-                        post_type: $('#epType', body).value,
-                        format: fmt,
-                        content_md: fmt === 'markdown' ? rawText : '',
-                        content: compiledHtml,
-                        cover: $('#epCover', body).value.trim(),
-                        tags: $('#epTags', body).value.split(',').map((s) => s.trim()).filter(Boolean),
-                        scheduled_at: $('#epSched', body).value.trim(),
-                        published: $('#epPub', body).checked,
-                        pinned: $('#epPin', body).checked,
-                        novel_mode: $('#epNovel', body).checked,
-                        chars_per_page: Math.max(300, Math.min(10000, Number($('#epChars', body).value) || 1800)),
-                    },
-                });
+                const json = {
+                    id: p.id,
+                    title: $('#epTitle', body).value.trim(),
+                    subtitle: $('#epSub', body).value.trim(),
+                    category: $('#epCategory', body).value.trim(),
+                    post_type: $('#epType', body).value,
+                    format: fmt,
+                    content_md: fmt === 'markdown' ? rawText : '',
+                    content: compiledHtml,
+                    cover: $('#epCover', body).value.trim(),
+                    tags: $('#epTags', body).value.split(',').map((s) => s.trim()).filter(Boolean),
+                    scheduled_at: $('#epSched', body).value.trim(),
+                    published: $('#epPub', body).checked,
+                    pinned: $('#epPin', body).checked,
+                    novel_mode: $('#epNovel', body).checked,
+                    chars_per_page: Math.max(300, Math.min(10000, Number($('#epChars', body).value) || 1800)),
+                };
+                if (new TextEncoder().encode(JSON.stringify(json)).length > 1500 * 1024) {
+                    return toast('单篇文章（含原文和 HTML）不能超过 1,500 KiB。草稿已保留。', true);
+                }
+                await request('api.php?action=save_post', { method: 'POST', json });
                 closeModal();
                 toast('帖子已保存');
                 await loadPosts();
@@ -1608,15 +1618,53 @@
         });
     }
 
-    async function loadPhotos() {
-        const res = await request('photo-wall.php');
-        state.albums = ensureAlbumIds(res.data);
-        if (state.albums.length && state.albumOpen.size === 0) state.albumOpen.add(0);
-        setAlbumsDirty(false);
-        renderAlbums();
+    function canEditAlbums() {
+        return !!state.albumsVersion && !state.albumsSaving;
     }
 
-    function renderPhotoTile(ph, pi, moveOptionsHtml, isNode = false) {
+    function updateAlbumControls() {
+        const locked = !canEditAlbums();
+        $('#newAlbumBtn').disabled = locked;
+        $('#toggleAlbumsBtn').disabled = locked;
+        $('#saveAlbumsBtn').disabled = locked || state.albumsUploading > 0;
+        $('#albumsWrap').inert = locked;
+    }
+
+    function applyAlbums(res) {
+        const validGroup = (g) => g && typeof g === 'object' && !Array.isArray(g)
+            && (!('photos' in g) || (Array.isArray(g.photos) && g.photos.every((p) => p && typeof p.url === 'string' && p.url.trim())));
+        if (!res.version || typeof res.version !== 'string' || !Array.isArray(res.data)
+            || !res.data.every((a) => validGroup(a) && (!('timeline' in a) || (Array.isArray(a.timeline) && a.timeline.every(validGroup))))) {
+            throw new Error('相册数据不完整，请重新读取。');
+        }
+        state.albums = ensureAlbumIds(res.data);
+        if (state.albums.length && state.albumOpen.size === 0) state.albumOpen.add(0);
+        renderAlbums();
+        state.albumsVersion = res.version;
+        setAlbumsDirty(false);
+    }
+
+    async function loadPhotos() {
+        if (state.albumsDirty || state.albumsSaving || state.albumsUploading) return;
+        const loadId = ++state.albumsLoadId;
+        state.albumsVersion = '';
+        updateAlbumControls();
+        const wrap = $('#albumsWrap');
+        wrap.textContent = '正在读取相册…';
+        try {
+            const res = await request('photo-wall.php');
+            if (loadId !== state.albumsLoadId || state.albumsDirty) return;
+            applyAlbums(res);
+        } catch (err) {
+            if (loadId !== state.albumsLoadId || state.albumsDirty) return;
+            wrap.textContent = '相册读取失败，已暂停编辑。请重新进入照片墙重试。';
+            throw err;
+        } finally {
+            updateAlbumControls();
+        }
+    }
+
+    function renderPhotoTile(ph, pi, canMove, isNode = false) {
         const rawHint = isRawPhotoName(ph.caption);
         const delCls = isNode ? 'node-ph-del-btn' : 'ph-del-btn';
         const capCls = isNode ? 'node-ph-caption' : 'ph-caption';
@@ -1632,7 +1680,7 @@
                     </div>
                 </div>
                 <input class="lh-input ${capCls}" style="padding:6px 10px;font-size:12.5px;" placeholder="${rawHint ? '自动隐藏文件名 · 可改说明' : '照片说明（可留空）'}" value="${esc(ph.caption || '')}">
-                ${moveOptionsHtml ? `<select class="lh-select lh-photo-move" aria-label="移动到其他分组">${moveOptionsHtml}</select>` : ''}
+                ${canMove ? '<select class="lh-select lh-photo-move" aria-label="移动到其他分组"><option value="">移动到...</option></select>' : ''}
             </div>
         `;
     }
@@ -1653,14 +1701,6 @@
             const nodes = Array.isArray(album.timeline) ? album.timeline : [];
             const directPhotos = Array.isArray(album.photos) ? album.photos : [];
             const isOpen = state.albumOpen.has(ai);
-            const buildMoveSelect = (currentLoc) => {
-                const opts = [`<option value="">移动到...</option>`];
-                nodes.forEach((n, ti) => {
-                    if (currentLoc !== `node:${ti}`) opts.push(`<option value="node:${ti}">→ ${esc(n.title || '节点 ' + (ti + 1))}</option>`);
-                });
-                if (currentLoc !== 'direct') opts.push(`<option value="direct">→ 未归档照片</option>`);
-                return opts.length > 1 ? opts.join('') : '';
-            };
 
             return `
             <div class="lh-card lh-album-card ${isOpen ? '' : 'is-collapsed'}" data-album-idx="${ai}" data-album-id="${esc(album.id)}">
@@ -1719,7 +1759,7 @@
                             </label>
                             ${(node.photos || []).length ? `
                                 <div class="lh-photo-grid">
-                                    ${(node.photos || []).map((ph, pi) => renderPhotoTile(ph, pi, buildMoveSelect(`node:${ni}`), true)).join('')}
+                                    ${(node.photos || []).map((ph, pi) => renderPhotoTile(ph, pi, true, true)).join('')}
                                 </div>
                             ` : ''}
                         </div>
@@ -1735,7 +1775,7 @@
                         </div>
                         ${directPhotos.length ? `
                             <div class="lh-photo-grid">
-                                ${directPhotos.map((ph, pi) => renderPhotoTile(ph, pi, buildMoveSelect('direct'), false)).join('')}
+                                ${directPhotos.map((ph, pi) => renderPhotoTile(ph, pi, nodes.length > 0)).join('')}
                             </div>
                         ` : ''}
                     </div>
@@ -1746,7 +1786,14 @@
     }
 
     function bindPhotoEvents() {
+        updateAlbumControls();
+        window.addEventListener('beforeunload', (event) => {
+            if (!state.albumsDirty && !state.albumsUploading) return;
+            event.preventDefault();
+            event.returnValue = true;
+        });
         $('#newAlbumBtn').addEventListener('click', () => {
+            if (!canEditAlbums()) return;
             state.albums.unshift({ id: genClientId('album'), title: '新相册', date: '', description: '', photos: [], timeline: [] });
             const shifted = new Set([0]);
             state.albumOpen.forEach((idx) => shifted.add(idx + 1));
@@ -1756,6 +1803,7 @@
         });
 
         $('#toggleAlbumsBtn').addEventListener('click', () => {
+            if (!canEditAlbums()) return;
             const allOpen = state.albums.length && state.albums.every((_, i) => state.albumOpen.has(i));
             state.albumOpen = allOpen ? new Set() : new Set(state.albums.map((_, i) => i));
             renderAlbums();
@@ -1785,6 +1833,17 @@
         };
 
         const uploadBatchToTarget = async (files, albumId, nodeId = null) => {
+            if (!canEditAlbums()) return;
+            state.albumsUploading++;
+            updateAlbumControls();
+            try {
+                await uploadPhotos(files, albumId, nodeId);
+            } finally {
+                state.albumsUploading--;
+                updateAlbumControls();
+            }
+        };
+        const uploadPhotos = async (files, albumId, nodeId) => {
             const rawList = Array.from(files || []);
             if (!rawList.length) return;
             const preparedItems = [];
@@ -1872,6 +1931,7 @@
         };
 
         $('#albumsWrap').addEventListener('click', (e) => {
+            if (!canEditAlbums()) return;
             const zoomImg = e.target.closest('.ph-zoom-img');
             if (zoomImg) {
                 const url = zoomImg.getAttribute('data-full-url') || zoomImg.src;
@@ -1977,6 +2037,7 @@
         });
 
         $('#albumsWrap').addEventListener('input', (e) => {
+            if (!canEditAlbums()) return;
             const albCard = e.target.closest('[data-album-idx]');
             if (!albCard) return;
             const ai = parseInt(albCard.getAttribute('data-album-idx'), 10);
@@ -2013,6 +2074,7 @@
             if (dz) dz.classList.remove('is-over');
         });
         $('#albumsWrap').addEventListener('drop', (e) => {
+            if (!canEditAlbums()) return;
             const dz = e.target.closest('.node-dropzone');
             if (!dz) return;
             e.preventDefault();
@@ -2025,7 +2087,21 @@
             uploadBatchToTarget(e.dataTransfer && e.dataTransfer.files, albumId, nodeId);
         });
 
+        // 等下拉框首次打开再生成目标，避免大型相册构造「照片数 × 节点数」个选项。
+        function preparePhotoMove({ target }) {
+            if (!canEditAlbums() || !target.classList.contains('lh-photo-move') || target.options.length > 1) return;
+            const album = state.albums[Number(target.closest('[data-album-idx]').dataset.albumIdx)];
+            const current = target.closest('[data-node-idx]')?.dataset.nodeIdx;
+            album.timeline.forEach((node, index) => {
+                if (current !== String(index)) target.add(new Option('→ ' + (node.title || '节点 ' + (index + 1)), 'node:' + index));
+            });
+            if (current !== undefined) target.add(new Option('→ 未归档照片', 'direct'));
+        }
+        $('#albumsWrap').addEventListener('focusin', preparePhotoMove);
+        $('#albumsWrap').addEventListener('pointerdown', preparePhotoMove);
+
         $('#albumsWrap').addEventListener('change', async (e) => {
+            if (!canEditAlbums()) return;
             const albCard = e.target.closest('[data-album-idx]');
             if (!albCard) return;
             const ai = parseInt(albCard.getAttribute('data-album-idx'), 10);
@@ -2068,13 +2144,21 @@
         });
 
         $('#saveAlbumsBtn').addEventListener('click', async () => {
+            if (!canEditAlbums() || state.albumsUploading) return;
+            state.albumsSaving = true;
+            updateAlbumControls();
             try {
-                const res = await request('photo-wall.php', { method: 'POST', json: { albums: state.albums } });
-                state.albums = ensureAlbumIds(res.data);
-                setAlbumsDirty(false);
-                renderAlbums();
+                const res = await request('photo-wall.php', {
+                    method: 'POST', json: { version: state.albumsVersion, albums: state.albums },
+                });
+                applyAlbums(res);
                 toast('照片墙已保存');
-            } catch (err) { toast(err.message, true); }
+            } catch (err) {
+                toast(err.message, true);
+            } finally {
+                state.albumsSaving = false;
+                updateAlbumControls();
+            }
         });
     }
 
@@ -3016,13 +3100,16 @@
         }
         const badge = chk.has_update
             ? `<span style="color:#15803d;font-weight:600;">发现新版本 ${esc(chk.tag_name || chk.latest_version || '')}</span>`
+            : chk.partial ? '<span>发布记录不完整，尚未确认最新版本</span>'
             : `<span style="color:#4b5563;">当前已是最新正式版本（${esc(chk.tag_name || '')}）</span>`;
         $('#updaterCheckTitle').innerHTML = `${badge} — ${esc(chk.release_name || '')}`;
         $('#updaterCheckMeta').innerHTML = `<span>当前：v${esc(chk.current_version || '')}</span><span>发布时间：${esc(chk.published_at || '')}</span><span>完整性校验：${chk.has_checksum ? '✅ SHA256SUMS.txt' : '无'}</span>${compareHtml ? `<span>${compareHtml}</span>` : ''}${linkHtml ? `<span>${linkHtml}</span>` : ''}`;
 
         const pending = Array.isArray(chk.pending_releases) ? chk.pending_releases : [];
         if (chk.has_update && pending.length > 0) {
-            $('#updaterCheckNotes').textContent = `从当前 v${chk.current_version || ''} 升级到 ${chk.tag_name || ''} 共包含以下 ${pending.length} 个版本的改动报告：`;
+            $('#updaterCheckNotes').textContent = chk.partial
+                ? `仅列出已读取的 ${pending.length} 个版本。其余版本的改动与风险请核对上游发布页。`
+                : `从当前 v${chk.current_version || ''} 升级到 ${chk.tag_name || ''} 共包含以下 ${pending.length} 个版本的改动报告：`;
             const tagBadge = {
                 security: '<span style="display:inline-block;padding:1px 7px;border-radius:999px;background:#fee2e2;color:#b91c1c;font-size:11px;font-weight:700;">安全修复</span>',
                 important: '<span style="display:inline-block;padding:1px 7px;border-radius:999px;background:#fef3c7;color:#92400e;font-size:11px;font-weight:700;">重要更新</span>',

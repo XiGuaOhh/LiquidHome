@@ -1,4 +1,5 @@
 import { applyContentSettings, defaultContent, type PostItem } from './content';
+import { sanitizeAlbums } from './photos';
 import { limitStr, safeUrl, sanitizeHtml } from './security';
 
 const hash = /^[a-f0-9]{64}$/i;
@@ -13,7 +14,7 @@ function record(value: unknown): Record<string, unknown> {
 }
 
 function rows(value: unknown, limit: number, label = '数据条目'): Record<string, unknown>[] {
-    if (!Array.isArray(value)) return [];
+    if (!Array.isArray(value)) throw new Error('备份中列表格式无效，已中止恢复。');
     if (value.length > limit) {
         throw new Error(`备份中 ${label} 数量 (${value.length}) 超过允许上限 (${limit})，已中止恢复以防截断丢数据。`);
     }
@@ -32,14 +33,26 @@ function number(value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): number 
     return Math.max(min, Math.min(max, Math.trunc(Number(value) || 0)));
 }
 
-function photos(value: unknown) {
-    return rows(value, 50000, '照片条目').flatMap((p) => {
-        const url = safeUrl(p.url, true);
-        return url ? [{
-            url, caption: limitStr(p.caption, 200),
-            thumbnail: safeUrl(p.thumbnail, true), preview_url: safeUrl(p.preview_url, true),
-        }] : [];
-    });
+export function markdownSource(value: unknown): string {
+    if (typeof value !== 'string' || Array.from(value).length > 200000) {
+        throw new Error('Markdown 原文必须是文字，最多 200,000 个字符。');
+    }
+    return value;
+}
+
+export function postTags(value: unknown): string[] {
+    if (!Array.isArray(value) || value.length > 50) throw new Error('文章标签必须为列表，最多 50 项。');
+    const tags = new Set<string>();
+    for (const raw of value) {
+        if (typeof raw !== 'string' || Array.from(raw.trim()).length > 30) throw new Error('每个文章标签最多 30 个字符。');
+        if (raw.trim()) tags.add(raw.trim());
+    }
+    return [...tags];
+}
+
+export function favorabilityName(value: unknown): string {
+    const name = String(value ?? '').trim();
+    return Array.from(name).length <= 100 ? name : '';
 }
 
 export function sanitizeRestoredKind(kind: string, value: unknown): unknown {
@@ -50,20 +63,18 @@ export function sanitizeRestoredKind(kind: string, value: unknown): unknown {
     switch (kind) {
         case 'content':
             return applyContentSettings(defaultContent(), body);
-        case 'posts':
-            return rows(value, 50000, '文章').filter((p) => typeof p.id === 'string' && id.test(p.id)).map((p): PostItem => {
+        case 'posts': {
+            const posts = rows(value, 50000, '文章');
+            if (!Array.isArray(value) || posts.length !== value.length) throw new Error('备份中的文章记录格式无效。');
+            const seen = new Set<string>();
+            return posts.map((p): PostItem => {
+                if (typeof p.id !== 'string' || !id.test(p.id) || seen.has(p.id)) throw new Error('备份中的文章 ID 无效或重复，已中止恢复。');
+                seen.add(p.id);
                 const format = p.format === 'markdown' ? 'markdown' : 'html';
-                const rawMd = format === 'markdown' ? String(p.content_md ?? '').trim() : '';
-                if (format === 'markdown' && Array.from(rawMd).length > 200000) {
-                    throw new Error('备份中的 Markdown 文章内容超过 200,000 字符上限。');
-                }
+                const rawMd = format === 'markdown' ? markdownSource(p.content_md ?? '') : '';
                 const rawContent = String(p.content ?? '');
                 if (textEncoder.encode(rawContent).byteLength > MAX_SINGLE_POST_BYTES * 2) {
                     throw new Error('备份中的单篇文章 HTML 内容过大，超过允许上限。');
-                }
-                const rawTags = Array.isArray(p.tags) ? p.tags : [];
-                if (rawTags.length > 50) {
-                    throw new Error(`备份中的文章标签数量 (${rawTags.length}) 超过上限 (50)。`);
                 }
                 const item: PostItem = {
                     id: String(p.id), title: limitStr(p.title, 150), subtitle: limitStr(p.subtitle, 250),
@@ -72,7 +83,7 @@ export function sanitizeRestoredKind(kind: string, value: unknown): unknown {
                     format,
                     content_md: rawMd,
                     content: sanitizeHtml(rawContent),
-                    cover: safeUrl(p.cover, true), tags: rawTags.map((t) => limitStr(t, 30)),
+                    cover: safeUrl(p.cover, true), tags: postTags(p.tags ?? []),
                     published: p.published === true, pinned: p.pinned === true, novel_mode: p.novel_mode === true,
                     chars_per_page: number(p.chars_per_page || 1800, 300, 10000),
                     scheduled_at: limitStr(p.scheduled_at, 40), created_at: limitStr(p.created_at, 40), updated_at: limitStr(p.updated_at, 40),
@@ -82,15 +93,9 @@ export function sanitizeRestoredKind(kind: string, value: unknown): unknown {
                 }
                 return item;
             });
+        }
         case 'photos':
-            return rows(value, 5000, '相册').map((a) => ({
-                id: limitStr(a.id, 120), title: limitStr(a.title, 120), description: limitStr(a.description, 500), date: limitStr(a.date, 40),
-                photos: photos(a.photos),
-                timeline: rows(a.timeline, 5000, '相册时间线节点').map((n) => ({
-                    id: limitStr(n.id, 120), title: limitStr(n.title, 120), description: limitStr(n.description, 500),
-                    date: limitStr(n.date, 40), photos: photos(n.photos),
-                })),
-            }));
+            return sanitizeAlbums(value);
         case 'carousel':
             return {
                 enabled: body.enabled === true, source: ['albums', 'nodes', 'photos'].includes(String(body.source)) ? body.source : 'all',
@@ -108,10 +113,16 @@ export function sanitizeRestoredKind(kind: string, value: unknown): unknown {
                 return safe ? [[safe, { lyrics: limitStr(record(note).lyrics, 30000), updated_at: limitStr(record(note).updated_at, 40) }]] : [];
             }));
         }
-        case 'favorability':
-            return rows(value, 50000, '好感度记录').map((r) => ({
-                username: limitStr(r.username, 80), score: number(r.score ?? -1, -1, 100), update_date: limitStr(r.update_date, 40),
-            })).filter((r) => r.username);
+        case 'favorability': {
+            const names = new Set<string>();
+            return rows(value, 50000, '好感度记录').map((r) => {
+                const username = favorabilityName(r.username);
+                const key = username.toLowerCase();
+                if (!username || names.has(key)) throw new Error('好感度用户名为空、重复或超过 100 个字符，已中止恢复。');
+                names.add(key);
+                return { username, score: number(r.score ?? -1, -1, 100), update_date: limitStr(r.update_date, 40) };
+            });
+        }
         case 'guest_messages':
             return rows(value, 10000, '访客快捷留言').map((m) => ({
                 id: limitStr(m.id, 120), message: limitStr(m.message, 2000), time: limitStr(m.time, 40), read: m.read === true,
@@ -155,8 +166,8 @@ export function sanitizeRestoredKind(kind: string, value: unknown): unknown {
         case 'stats':
             return Object.fromEntries(Object.entries(body).filter(([date]) => day.test(date)).sort().slice(-3650).map(([date, entry]) => {
                 const stat = record(entry);
-                const uv = tokens(stat.uv_hashes, hash, 50000, '访客哈希');
-                return [date, { pv: number(stat.pv), uv_count: number(stat.uv_count ?? uv.length), ...(uv.length ? { uv_hashes: uv } : {}) }];
+                const uv = tokens(stat.uv_hashes ?? stat.uv, hash, 50000, '访客哈希');
+                return [date, { pv: number(stat.pv), uv_count: Math.max(uv.length, number(stat.uv_count)), ...(uv.length ? { uv_hashes: uv } : {}) }];
             }));
         default:
             throw new Error('备份包含不支持的栏目。');

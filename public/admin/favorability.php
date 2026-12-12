@@ -10,7 +10,7 @@ function lh_fav_clean_records(array $records): array
         if (!is_array($record)) {
             continue;
         }
-        $username = lh_limit_str(trim((string) ($record['username'] ?? '')), 100);
+        $username = lh_fav_username($record['username'] ?? '');
         if ($username === '') {
             continue;
         }
@@ -19,7 +19,7 @@ function lh_fav_clean_records(array $records): array
             continue;
         }
         $date = lh_limit_str(trim((string) ($record['update_date'] ?? '')), 30);
-        $key = function_exists('mb_strtolower') ? mb_strtolower($username, 'UTF-8') : strtolower($username);
+        $key = lh_fav_key($username);
         $clean[$key] = [
             'username'    => $username,
             'score'       => $score,
@@ -31,10 +31,10 @@ function lh_fav_clean_records(array $records): array
 
 function lh_fav_find(array $records, string $username): int
 {
-    $needle = function_exists('mb_strtolower') ? mb_strtolower($username, 'UTF-8') : strtolower($username);
+    $needle = lh_fav_key($username);
     foreach ($records as $idx => $rec) {
         $current = (string) ($rec['username'] ?? '');
-        $currentKey = function_exists('mb_strtolower') ? mb_strtolower($current, 'UTF-8') : strtolower($current);
+        $currentKey = lh_fav_key($current);
         if ($currentKey === $needle) {
             return $idx;
         }
@@ -55,11 +55,6 @@ function lh_fav_parse_score($rawScore): int
         throw new InvalidArgumentException('好感度须在 0–100 之间，或设为 -1（未知）。');
     }
     return $score;
-}
-
-function lh_fav_key(string $username): string
-{
-    return function_exists('mb_strtolower') ? mb_strtolower($username, 'UTF-8') : strtolower($username);
 }
 
 try {
@@ -89,7 +84,7 @@ try {
         }
         $rules = $publicContent['favorability_rules'] ?? lh_default_favorability_rules();
         $records = lh_fav_clean_records(lh_read('favorability'));
-        $username = lh_limit_str(trim((string) ($_GET['username'] ?? '')), 100);
+        $username = lh_fav_username($_GET['username'] ?? '');
         $index = $username === '' ? -1 : lh_fav_find($records, $username);
         if ($index < 0) {
             lh_json_response(['success' => true, 'found' => false, 'rules' => $rules]);
@@ -109,7 +104,7 @@ try {
         $rawRules = is_array($body['rules'] ?? null) ? $body['rules'] : $body;
         $cleanRules = lh_sanitize_favorability_rules($rawRules);
         lh_update('content', static function (array $current) use ($cleanRules): array {
-            $base = array_replace_recursive(lh_default_content(), $current);
+            $base = lh_merge_content_defaults(lh_default_content(), $current);
             $base['favorability_rules'] = $cleanRules;
             return $base;
         }, true, '修改好感度分段寄语规则');
@@ -121,7 +116,7 @@ try {
         $rawUsers = array_slice((array) ($body['usernames'] ?? []), 0, 500);
         $targets = [];
         foreach ($rawUsers as $u) {
-            $name = lh_limit_str(trim((string) $u), 100);
+            $name = lh_fav_username($u);
             if ($name !== '') {
                 $targets[lh_fav_key($name)] = true;
             }
@@ -150,7 +145,7 @@ try {
         $rawUsers = array_slice((array) ($body['usernames'] ?? []), 0, 500);
         $targets = [];
         foreach ($rawUsers as $u) {
-            $name = lh_limit_str(trim((string) $u), 100);
+            $name = lh_fav_username($u);
             if ($name !== '') {
                 $targets[lh_fav_key($name)] = true;
             }
@@ -179,13 +174,13 @@ try {
     $updated = lh_update('favorability', static function (array $current) use ($action, $body): array {
         $records = lh_fav_clean_records($current);
         if ($action === 'save') {
-            $username = lh_limit_str(trim((string) ($body['username'] ?? '')), 100);
+            $username = lh_fav_username($body['username'] ?? '');
             if ($username === '') {
                 throw new InvalidArgumentException('请输入用户名。');
             }
             $score = lh_fav_parse_score($body['score'] ?? -1);
             $date = lh_limit_str(trim((string) ($body['update_date'] ?? date('Y-m-d'))), 30);
-            $originalUsername = lh_limit_str(trim((string) ($body['original_username'] ?? '')), 100);
+            $originalUsername = lh_fav_username($body['original_username'] ?? '');
             $index = $originalUsername === '' ? lh_fav_find($records, $username) : lh_fav_find($records, $originalUsername);
             $sameIndex = lh_fav_find($records, $username);
             if ($sameIndex >= 0 && $sameIndex !== $index) {
@@ -200,7 +195,7 @@ try {
             return $records;
         }
         if ($action === 'delete') {
-            $username = lh_limit_str(trim((string) ($body['username'] ?? '')), 100);
+            $username = lh_fav_username($body['username'] ?? '');
             $index = lh_fav_find($records, $username);
             if ($index < 0) {
                 throw new InvalidArgumentException('未找到对应记录。');
